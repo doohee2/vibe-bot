@@ -29,12 +29,19 @@ from bot import (
     FileReloadWatcher,
     SingleInstanceLock,
     VibeBot,
+    format_diff_text_to_html,
     format_log_preview,
     format_project_banner,
+    format_project_banner_html,
+    format_project_label_html,
+    format_rich_text_to_html,
     is_authorized_chat,
     make_callback_data,
     should_attach_as_file,
+    split_html_message_chunks,
     split_message_chunks,
+    strip_html_for_log,
+    truncate_html_preview,
 )
 from config import (
     AppConfig,
@@ -500,15 +507,96 @@ class FormattingAndTokenTests(unittest.TestCase):
         self.assertIn("[ simple-schedule ]", b1)
         self.assertNotIn("폴더:", b1)
 
+        b1_html = format_project_banner_html(e1)
+        self.assertIn("<b>[ simple-schedule ]</b>", b1_html)
+        self.assertNotIn("폴더:", b1_html)
+
         e2 = ProjectEntry(
             alias="cal",
             name="simple-schedule",
             path=r"C:\dev\simple-schedule",
-            title="캘린더 일정 앱",
+            title="캘린더 & 일정 <앱>",
         )
         b2 = format_project_banner(e2)
-        self.assertIn("[ 캘린더 일정 앱 ]", b2)
+        self.assertIn("[ 캘린더 & 일정 <앱> ]", b2)
         self.assertIn("폴더: simple-schedule", b2)
+
+        b2_html = format_project_banner_html(e2)
+        self.assertIn("<b>[ 캘린더 &amp; 일정 &lt;앱&gt; ]</b>", b2_html)
+        self.assertIn("폴더: <b>simple-schedule</b>", b2_html)
+        self.assertEqual(
+            format_project_label_html(e2),
+            "<b>캘린더 &amp; 일정 &lt;앱&gt; (simple-schedule)</b>",
+        )
+
+    def test_main_menu_html_bolds_titles_and_project_labels(self) -> None:
+        entries = [
+            ProjectEntry(alias="p-z", name="zeta-app", path=r"C:\dev\zeta-app"),
+            ProjectEntry(alias="p-g", name="budget", path=r"C:\dev\budget", title="가계부"),
+        ]
+        menu_html = VibeBot._build_main_menu_html(
+            entries, selected_entry=entries[0], recent_aliases=["p-z"]
+        )
+        self.assertIn("<b>[프로젝트 목록] 등록 2개</b>", menu_html)
+        self.assertIn("<b>[최근 선택]</b>", menu_html)
+        self.assertIn("★ <b>zeta-app</b> (선택됨)", menu_html)
+        self.assertIn("<b>[가나다순]</b>", menu_html)
+        self.assertIn("- <b>가계부 (budget)</b>", menu_html)
+
+    def test_rich_text_and_diff_html_formatting(self) -> None:
+        sample = (
+            "## 전체 동작 흐름\n"
+            "1. **감시 대상**: `bot.py` & `config.py`\n"
+            "2. 백그라운드 감시 루프 (a < b)\n"
+            "  1) 세부 항목\n"
+            "(3) 괄호 번호\n"
+            "① 원문자 번호\n"
+            "[현재 적용 설정]\n"
+            "```python\n"
+            "# 코드 주석은 제목 아님\n"
+            "1. 코드 안의 번호\n"
+            "x = a < b\n"
+            "```"
+        )
+        rendered = format_rich_text_to_html(sample)
+        self.assertIn("<b>전체 동작 흐름</b>", rendered)
+        self.assertIn("<b>1. 감시 대상</b>: `bot.py` &amp; `config.py`", rendered)
+        self.assertIn("<b>2.</b> 백그라운드 감시 루프 (a &lt; b)", rendered)
+        self.assertIn("  <b>1)</b> 세부 항목", rendered)
+        self.assertIn("<b>(3)</b> 괄호 번호", rendered)
+        self.assertIn("<b>①</b> 원문자 번호", rendered)
+        self.assertIn("<b>[현재 적용 설정]</b>", rendered)
+        self.assertIn("# 코드 주석은 제목 아님", rendered)
+        self.assertNotIn("<b># 코드 주석은 제목 아님</b>", rendered)
+        self.assertIn("1. 코드 안의 번호", rendered)
+        self.assertNotIn("<b>1.</b> 코드 안의 번호", rendered)
+        self.assertIn("x = a &lt; b", rendered)
+
+        diff_sample = (
+            "[Staged diff --stat]\n"
+            " bot.py | 10 +++++-----\n"
+            "@@ -1,2 +1,2 @@\n"
+            "+1. **raw diff <tag>**\n"
+            "[Untracked 신규 파일 (1개)]\n"
+            "  + new.py"
+        )
+        diff_html = format_diff_text_to_html(diff_sample)
+        self.assertIn("<b>[Staged diff --stat]</b>", diff_html)
+        self.assertIn("<b>[Untracked 신규 파일 (1개)]</b>", diff_html)
+        self.assertIn("+1. **raw diff &lt;tag&gt;**", diff_html)
+
+    def test_split_html_chunks_and_preview_preserve_balanced_bold_tags(self) -> None:
+        long_bold = "<b>" + ("가" * 60) + "</b>"
+        chunks = split_html_message_chunks(long_bold, max_len=25)
+        self.assertGreater(len(chunks), 2)
+        for chunk in chunks:
+            self.assertLessEqual(len(chunk), 25)
+            self.assertEqual(chunk.count("<b>"), chunk.count("</b>"))
+        self.assertEqual(strip_html_for_log("".join(chunks)), "가" * 60)
+
+        preview = truncate_html_preview("<b>제목 &amp; 설명 " + ("x" * 50) + "</b>", max_chars=9)
+        self.assertEqual(preview, "<b>제목</b>")
+        self.assertEqual(preview.count("<b>"), preview.count("</b>"))
 
     def test_suggest_commit_message(self) -> None:
         self.assertEqual(suggest_commit_message(""), "Update via vibe-bot")

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 import os
+import re
 import secrets
 import sys
 import tempfile
@@ -16,7 +18,7 @@ from typing import Any
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction
-from telegram.error import TelegramError
+from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -210,6 +212,178 @@ class ActionTokenStore:
         self._tokens.pop(token, None)
 
 
+_BOLD_TAG_RE = re.compile(r"</?b>")
+_CODE_FENCE_RE = re.compile(r"^\s*```")
+_MD_HEADING_RE = re.compile(r"^(\s*)#{1,6}\s+(.+?)\s*$")
+_BRACKET_TITLE_RE = re.compile(r"^(\s*)(\[[^\[\]\n]{1,60}\])\s*$")
+_NUMBERED_LINE_RE = re.compile(
+    r"^(\s*)((?:\d+(?:[.-]\d+)*[.)]|\(\d+\)|[①-⑳]))(\s+)(.*)$"
+)
+_INLINE_CODE_SPLIT_RE = re.compile(r"(`[^`\n]+`)")
+_MD_BOLD_RE = re.compile(r"\*\*([^\n*]+(?:\*(?!\*)[^\n*]*)*)\*\*")
+_ADJACENT_BOLD_RE = re.compile(r"</b>(\s*)<b>")
+_DIFF_SECTION_HEADER_RE = re.compile(
+    r"^\[(?:Staged diff|Unstaged diff|Untracked 신규 파일)[^\n\]]*\]$"
+)
+
+
+def escape_html(text: str) -> str:
+    """Escape text for Telegram HTML parse_mode."""
+    return html.escape(text or "", quote=False)
+
+
+def bold_html(text: str) -> str:
+    """Wrap escaped text in Telegram HTML bold tags."""
+    if not text:
+        return ""
+    return f"<b>{escape_html(text)}</b>"
+
+
+def strip_html_for_log(text: str) -> str:
+    """Convert Telegram HTML bold formatting back to readable plain text."""
+    return html.unescape(_BOLD_TAG_RE.sub("", text or ""))
+
+
+def _is_bold_open(html_fragment: str) -> bool:
+    open_bold = False
+    for match in _BOLD_TAG_RE.finditer(html_fragment):
+        open_bold = match.group(0) == "<b>"
+    return open_bold
+
+
+def _safe_html_cut_index(text: str, limit: int) -> int:
+    """Return a split index <= limit without breaking an HTML tag or entity."""
+    if len(text) <= limit:
+        return len(text)
+    nl = text.rfind("\n", 0, limit)
+    if nl > 0:
+        return nl + 1
+    cut = limit
+    last_lt = text.rfind("<", 0, cut)
+    last_gt = text.rfind(">", 0, cut)
+    if last_lt > last_gt:
+        cut = last_lt
+    last_amp = text.rfind("&", 0, cut)
+    last_semi = text.rfind(";", 0, cut)
+    if last_amp > last_semi and (cut - last_amp) <= 10:
+        cut = last_amp
+    return cut if cut > 0 else limit
+
+
+def split_html_message_chunks(html_text: str, max_len: int = MAX_CHUNK_LEN) -> list[str]:
+    """Split Telegram HTML text into balanced chunks <= max_len without breaking <b> tags."""
+    if not html_text:
+        return ["(빈 응답)"]
+    if len(html_text) <= max_len:
+        return [html_text]
+
+    effective_limit = max(16, max_len - 7)
+    chunks: list[str] = []
+    remaining = html_text
+    while remaining:
+        if len(remaining) <= max_len:
+            chunks.append(remaining)
+            break
+        split_at = _safe_html_cut_index(remaining, effective_limit)
+        head = remaining[:split_at].rstrip("\n")
+        tail = remaining[split_at:].lstrip("\n")
+        if _is_bold_open(head):
+            head = f"{head}</b>"
+            tail = f"<b>{tail}"
+        head = head.replace("<b></b>", "")
+        tail = tail.replace("<b></b>", "")
+        if head:
+            chunks.append(head)
+        remaining = tail
+    return chunks or ["(빈 응답)"]
+
+
+def truncate_html_preview(html_text: str, max_chars: int = 1200) -> str:
+    """Truncate Telegram HTML safely while keeping <b> tags balanced."""
+    if len(html_text) <= max_chars:
+        return html_text
+    cut = _safe_html_cut_index(html_text, max_chars)
+    preview = html_text[:cut].rstrip()
+    if _is_bold_open(preview):
+        preview = f"{preview}</b>"
+    return preview.replace("<b></b>", "")
+
+
+def _format_inline_bold_html(text: str) -> str:
+    """Escape text for Telegram HTML and convert Markdown **bold** outside inline code."""
+    parts = _INLINE_CODE_SPLIT_RE.split(text)
+    rendered: list[str] = []
+    for idx, part in enumerate(parts):
+        escaped = escape_html(part)
+        if idx % 2 == 1:
+            rendered.append(escaped)
+        else:
+            rendered.append(_MD_BOLD_RE.sub(r"<b>\1</b>", escaped))
+    return _ADJACENT_BOLD_RE.sub(r"\1", "".join(rendered))
+
+
+def format_rich_text_to_html(text: str) -> str:
+    """Convert plain/Markdown text to safe Telegram HTML with bold titles and numbers."""
+    lines = (text or "").split("\n")
+    out: list[str] = []
+    in_code_block = False
+
+    for line in lines:
+        if _CODE_FENCE_RE.match(line):
+            in_code_block = not in_code_block
+            out.append(escape_html(line))
+            continue
+        if in_code_block:
+            out.append(escape_html(line))
+            continue
+
+        heading_m = _MD_HEADING_RE.match(line)
+        if heading_m:
+            indent, title_body = heading_m.group(1), heading_m.group(2)
+            cleaned_title = _MD_BOLD_RE.sub(r"\1", title_body).strip()
+            out.append(f"{indent}{bold_html(cleaned_title)}")
+            continue
+
+        bracket_m = _BRACKET_TITLE_RE.match(line)
+        if bracket_m:
+            indent, bracket_title = bracket_m.group(1), bracket_m.group(2)
+            out.append(f"{indent}{bold_html(bracket_title)}")
+            continue
+
+        num_m = _NUMBERED_LINE_RE.match(line)
+        if num_m:
+            indent, num_token, sep, rest = (
+                num_m.group(1),
+                num_m.group(2),
+                num_m.group(3),
+                num_m.group(4),
+            )
+            rendered_rest = _format_inline_bold_html(rest)
+            combined = f"{indent}{bold_html(num_token)}{sep}{rendered_rest}"
+            out.append(_ADJACENT_BOLD_RE.sub(r"\1", combined))
+            continue
+
+        out.append(_format_inline_bold_html(line))
+
+    return "\n".join(out)
+
+
+def format_diff_text_to_html(text: str) -> str:
+    """Escape git diff/stat output for Telegram HTML and bold only section title lines."""
+    out: list[str] = []
+    for line in (text or "").split("\n"):
+        if _DIFF_SECTION_HEADER_RE.match(line.strip()):
+            out.append(bold_html(line))
+        else:
+            out.append(escape_html(line))
+    return "\n".join(out)
+
+
+def format_project_label_html(entry: ProjectEntry) -> str:
+    """Format project alias and folder name in bold HTML."""
+    return bold_html(entry.display_label)
+
+
 def format_project_banner(entry: ProjectEntry) -> str:
     """Prominent plain-text header banner shown at the top of project messages."""
     bar = "━━━━━━━━━━━━━━━━━━━━"
@@ -217,6 +391,21 @@ def format_project_banner(entry: ProjectEntry) -> str:
         lines = [bar, f"[ {entry.title} ]", f"폴더: {entry.folder_name}", bar]
     else:
         lines = [bar, f"[ {entry.folder_name} ]", bar]
+    return "\n".join(lines)
+
+
+def format_project_banner_html(entry: ProjectEntry) -> str:
+    """Prominent Telegram HTML header banner with bold title and folder name."""
+    bar = "━━━━━━━━━━━━━━━━━━━━"
+    if entry.title:
+        lines = [
+            bar,
+            bold_html(f"[ {entry.title} ]"),
+            f"폴더: {bold_html(entry.folder_name)}",
+            bar,
+        ]
+    else:
+        lines = [bar, bold_html(f"[ {entry.folder_name} ]"), bar]
     return "\n".join(lines)
 
 
@@ -348,19 +537,37 @@ class VibeBot:
         text: str,
         *,
         reply_markup: InlineKeyboardMarkup | None = None,
+        is_html: bool = False,
     ) -> Any:
+        log_text = strip_html_for_log(text) if is_html else text
         logger.info(
             "[TG OUT] MSG chat=%s | %s%s",
             chat_id,
-            format_log_preview(text, secret_token=self.config.telegram_bot_token),
+            format_log_preview(log_text, secret_token=self.config.telegram_bot_token),
             self._format_buttons_for_log(reply_markup),
         )
-        return await bot_api.send_message(
-            chat_id=chat_id,
-            text=text,
-            parse_mode=None,
-            reply_markup=reply_markup,
-        )
+        if not is_html:
+            return await bot_api.send_message(
+                chat_id=chat_id,
+                text=text,
+                parse_mode=None,
+                reply_markup=reply_markup,
+            )
+        try:
+            return await bot_api.send_message(
+                chat_id=chat_id,
+                text=text,
+                parse_mode="HTML",
+                reply_markup=reply_markup,
+            )
+        except BadRequest as exc:
+            logger.warning("HTML 메시지 파싱 실패 — 일반 텍스트로 폴백 전송: %s", exc)
+            return await bot_api.send_message(
+                chat_id=chat_id,
+                text=strip_html_for_log(text),
+                parse_mode=None,
+                reply_markup=reply_markup,
+            )
 
     async def _send_document(
         self,
@@ -495,16 +702,31 @@ class VibeBot:
         *,
         filename_prefix: str = "output",
         reply_markup: InlineKeyboardMarkup | None = None,
+        html_text: str | None = None,
     ) -> None:
         content = text.strip() or "(빈 응답)"
-        if should_attach_as_file(content):
-            preview = content[:1200].rstrip()
-            summary = (
-                f"{preview}\n\n"
-                f"... (전체 {len(content):,}자 — 아래 첨부 파일로 전체 내용을 확인하세요)"
-            )
-            chunks = split_message_chunks(summary)
-            await self._send_message(context.bot, chat_id, chunks[0])
+        html_content = html_text.strip() if html_text is not None else None
+        too_many_html_chunks = (
+            html_content is not None
+            and len(split_html_message_chunks(html_content)) > ATTACH_MAX_CHUNKS
+        )
+        if should_attach_as_file(content) or too_many_html_chunks:
+            if html_content is not None:
+                preview_html = truncate_html_preview(html_content, max_chars=1200)
+                summary_html = (
+                    f"{preview_html}\n\n"
+                    f"... (전체 {len(content):,}자 — 아래 첨부 파일로 전체 내용을 확인하세요)"
+                )
+                preview_chunks = split_html_message_chunks(summary_html)
+                await self._send_message(context.bot, chat_id, preview_chunks[0], is_html=True)
+            else:
+                preview = content[:1200].rstrip()
+                summary = (
+                    f"{preview}\n\n"
+                    f"... (전체 {len(content):,}자 — 아래 첨부 파일로 전체 내용을 확인하세요)"
+                )
+                chunks = split_message_chunks(summary)
+                await self._send_message(context.bot, chat_id, chunks[0])
 
             tmp_path: Path | None = None
             try:
@@ -531,6 +753,19 @@ class VibeBot:
                         tmp_path.unlink()
                     except OSError:
                         pass
+            return
+
+        if html_content is not None:
+            chunks = split_html_message_chunks(html_content)
+            for idx, chunk in enumerate(chunks):
+                markup = reply_markup if idx == len(chunks) - 1 else None
+                await self._send_message(
+                    context.bot,
+                    chat_id,
+                    chunk,
+                    reply_markup=markup,
+                    is_html=True,
+                )
             return
 
         chunks = split_message_chunks(content)
@@ -576,12 +811,45 @@ class VibeBot:
                 lines.append(f"- {p.display_label}")
         return "\n".join(lines)
 
+    @staticmethod
+    def _build_main_menu_html(
+        projects: list[ProjectEntry],
+        selected_entry: ProjectEntry | None = None,
+        recent_aliases: list[str] | None = None,
+    ) -> str:
+        if not projects:
+            return (
+                f"{bold_html('[프로젝트 목록]')} 등록된 프로젝트가 없습니다.\n"
+                "[폴더 스캔] 버튼이나 /add &lt;ID&gt; &lt;폴더경로&gt; [| 별칭] 으로 추가하세요."
+            )
+        recent_projects, other_projects = split_projects_for_display(
+            projects, recent_aliases or ()
+        )
+        lines: list[str] = []
+        if selected_entry is not None:
+            lines.append(format_project_banner_html(selected_entry))
+            lines.append("")
+        lines.append(bold_html(f"[프로젝트 목록] 등록 {len(projects)}개"))
+        if recent_projects:
+            lines.append(bold_html("[최근 선택]"))
+            for p in recent_projects:
+                mark = " (선택됨)" if selected_entry and p.alias == selected_entry.alias else ""
+                lines.append(f"★ {format_project_label_html(p)}{mark}")
+            if other_projects:
+                lines.append(bold_html("[가나다순]"))
+                for p in other_projects:
+                    lines.append(f"- {format_project_label_html(p)}")
+        else:
+            for p in other_projects:
+                lines.append(f"- {format_project_label_html(p)}")
+        return "\n".join(lines)
+
     async def _send_main_menu(self, context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> None:
         projects = self.projects.list_projects()
         selected_alias = self.state.selected_alias
         selected_entry = self.projects.get(selected_alias) if selected_alias else None
         recent_aliases = self.state.recent_aliases
-        header = self._build_main_menu_text(projects, selected_entry, recent_aliases)
+        header = self._build_main_menu_html(projects, selected_entry, recent_aliases)
         await self._send_message(
             context.bot,
             chat_id,
@@ -589,6 +857,7 @@ class VibeBot:
             reply_markup=self._build_main_menu_keyboard(
                 projects, selected_entry, recent_aliases
             ),
+            is_html=True,
         )
 
     async def _send_project_detail(
@@ -602,21 +871,40 @@ class VibeBot:
         new_armed = self.state.is_new_session_armed(entry.alias)
         mode_text = "새 대화(다음 1회)" if new_armed else "이어가기(-c)"
         busy_text = "실행 중" if self.lock_manager.is_busy(entry.path) else "대기"
-        lines = [
+        summary_text = summary.format_text()
+        mode_label = self.config.effective_agy_mode_label()
+        plain_lines = [
             format_project_banner(entry),
             f"별칭: {entry.title or '(미설정 — [별칭 설정] 또는 /title 명령)'}",
             f"폴더명: {entry.folder_name} (ID: {entry.alias})",
             f"경로: {entry.path}",
-            f"상태: {busy_text} / 대화 모드: {mode_text} / AGY_MODE: {self.config.effective_agy_mode_label()}",
+            f"상태: {busy_text} / 대화 모드: {mode_text} / AGY_MODE: {mode_label}",
             "",
-            summary.format_text(),
+            summary_text,
+            "",
+            "일반 텍스트를 보내면 이 프로젝트에서 agy를 실행합니다.",
+        ]
+        title_html = (
+            bold_html(entry.title)
+            if entry.title
+            else "(미설정 — [별칭 설정] 또는 /title 명령)"
+        )
+        html_lines = [
+            format_project_banner_html(entry),
+            f"별칭: {title_html}",
+            f"폴더명: {bold_html(entry.folder_name)} (ID: {escape_html(entry.alias)})",
+            f"경로: {escape_html(entry.path)}",
+            f"상태: {escape_html(busy_text)} / 대화 모드: {escape_html(mode_text)} / AGY_MODE: {escape_html(mode_label)}",
+            "",
+            escape_html(summary_text),
             "",
             "일반 텍스트를 보내면 이 프로젝트에서 agy를 실행합니다.",
         ]
         await self._send_long_text(
             context,
             chat_id,
-            "\n".join(lines),
+            "\n".join(plain_lines),
+            html_text="\n".join(html_lines),
             filename_prefix=f"status_{entry.alias}",
             reply_markup=self._build_project_keyboard(entry, new_armed),
         )
@@ -651,10 +939,19 @@ class VibeBot:
             return
 
         rows: list[list[InlineKeyboardButton]] = []
-        lines = [f"[폴더 스캔] {self.config.workspace_root}", "버튼을 눌러 등록/해제하세요."]
+        lines = [
+            f"{bold_html('[폴더 스캔]')} {escape_html(self.config.workspace_root)}",
+            "버튼을 눌러 등록/해제하세요.",
+        ]
         for idx, folder in enumerate(folders):
             existing = self.projects.find_by_path(folder)
-            status = f"등록됨({existing.alias})" if existing else "미등록"
+            if existing:
+                if existing.title:
+                    status_html = f"등록됨({bold_html(existing.title)} / {escape_html(existing.alias)})"
+                else:
+                    status_html = f"등록됨({escape_html(existing.alias)})"
+            else:
+                status_html = "미등록"
             btn_label = f"{'해제' if existing else '등록'}: {folder.name}"
             if len(btn_label) > 36:
                 btn_label = btn_label[:33] + "..."
@@ -666,7 +963,7 @@ class VibeBot:
                     )
                 ]
             )
-            lines.append(f"- {folder.name}: {status}")
+            lines.append(f"- {bold_html(folder.name)}: {status_html}")
         rows.append(
             [InlineKeyboardButton("프로젝트 목록", callback_data=make_callback_data("menu", "list"))]
         )
@@ -675,6 +972,7 @@ class VibeBot:
             chat_id,
             "\n".join(lines),
             reply_markup=InlineKeyboardMarkup(rows),
+            is_html=True,
         )
 
     async def _send_all_git_status(self, context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> None:
@@ -684,21 +982,31 @@ class VibeBot:
         if not projects:
             await self._send_message(context.bot, chat_id, "등록된 프로젝트가 없습니다.")
             return
-        sections = ["[전체 Git 상태]"]
+        plain_sections = ["[전체 Git 상태]"]
+        html_sections = [bold_html("[전체 Git 상태]")]
         for entry in projects:
             summary = await self.git.get_project_summary(entry.path)
             if not summary.is_repo:
-                sections.append(f"\n- {entry.display_label}: {summary.error}")
+                plain_sections.append(f"\n- {entry.display_label}: {summary.error}")
+                html_sections.append(
+                    f"\n- {format_project_label_html(entry)}: {escape_html(summary.error)}"
+                )
             else:
                 changed = len([ln for ln in summary.status_short.splitlines() if ln.strip()])
-                sections.append(
+                last_commit = summary.last_commit or "(커밋 없음)"
+                plain_sections.append(
                     f"\n- {entry.display_label} [{summary.branch}] "
-                    f"변경 {changed}건 | {summary.last_commit or '(커밋 없음)'}"
+                    f"변경 {changed}건 | {last_commit}"
+                )
+                html_sections.append(
+                    f"\n- {format_project_label_html(entry)} [{escape_html(summary.branch)}] "
+                    f"변경 {changed}건 | {escape_html(last_commit)}"
                 )
         await self._send_long_text(
             context,
             chat_id,
-            "\n".join(sections),
+            "\n".join(plain_sections),
+            html_text="\n".join(html_sections),
             filename_prefix="git_status_all",
             reply_markup=InlineKeyboardMarkup(
                 [[InlineKeyboardButton("프로젝트 목록", callback_data=make_callback_data("menu", "list"))]]
@@ -711,14 +1019,18 @@ class VibeBot:
         summary = await self.git.get_project_summary(entry.path)
         if not summary.is_repo:
             await self._send_message(
-                context.bot, chat_id, f"{format_project_banner(entry)}\n{summary.error}"
+                context.bot,
+                chat_id,
+                f"{format_project_banner_html(entry)}\n{escape_html(summary.error)}",
+                is_html=True,
             )
             return
         if summary.is_clean:
             await self._send_message(
                 context.bot,
                 chat_id,
-                f"{format_project_banner(entry)}\n커밋할 변경 사항이 없습니다.",
+                f"{format_project_banner_html(entry)}\n커밋할 변경 사항이 없습니다.",
+                is_html=True,
             )
             return
 
@@ -727,10 +1039,10 @@ class VibeBot:
             {"kind": "commit_choice", "alias": entry.alias, "default_msg": default_msg}
         )
         text = (
-            f"{format_project_banner(entry)}\n"
-            f"[Commit & Push 준비]\n"
-            f"브랜치: {summary.branch}\n"
-            f"제안 기본 메시지: {default_msg}\n\n"
+            f"{format_project_banner_html(entry)}\n"
+            f"{bold_html('[Commit & Push 준비]')}\n"
+            f"브랜치: {escape_html(summary.branch)}\n"
+            f"제안 기본 메시지: {escape_html(default_msg)}\n\n"
             "커밋 메시지 방식을 선택하세요."
         )
         markup = InlineKeyboardMarkup(
@@ -758,7 +1070,7 @@ class VibeBot:
                 ],
             ]
         )
-        await self._send_message(context.bot, chat_id, text, reply_markup=markup)
+        await self._send_message(context.bot, chat_id, text, reply_markup=markup, is_html=True)
 
     async def _execute_commit_msg_generation(
         self,
@@ -779,7 +1091,10 @@ class VibeBot:
             )
         except ProjectBusyError as exc:
             await self._send_message(
-                context.bot, chat_id, f"{format_project_banner(entry)}\n{exc}"
+                context.bot,
+                chat_id,
+                f"{format_project_banner_html(entry)}\n{escape_html(str(exc))}",
+                is_html=True,
             )
             return
         except Exception as exc:
@@ -787,7 +1102,8 @@ class VibeBot:
             await self._send_message(
                 context.bot,
                 chat_id,
-                f"{format_project_banner(entry)}\n커밋 메시지 생성 중 오류: {exc}",
+                f"{format_project_banner_html(entry)}\n커밋 메시지 생성 중 오류: {escape_html(str(exc))}",
+                is_html=True,
             )
             return
 
@@ -796,7 +1112,8 @@ class VibeBot:
             await self._send_message(
                 context.bot,
                 chat_id,
-                f"{format_project_banner(entry)}\n{err}\n다른 방식을 선택하세요.",
+                f"{format_project_banner_html(entry)}\n{escape_html(err)}\n다른 방식을 선택하세요.",
+                is_html=True,
             )
             await self._prompt_commit_options(context, chat_id, entry)
             return
@@ -822,14 +1139,18 @@ class VibeBot:
         summary = await self.git.get_project_summary(entry.path)
         if not summary.is_repo:
             await self._send_message(
-                context.bot, chat_id, f"{format_project_banner(entry)}\n{summary.error}"
+                context.bot,
+                chat_id,
+                f"{format_project_banner_html(entry)}\n{escape_html(summary.error)}",
+                is_html=True,
             )
             return
         if summary.is_clean:
             await self._send_message(
                 context.bot,
                 chat_id,
-                f"{format_project_banner(entry)}\n커밋할 변경 사항이 없습니다.",
+                f"{format_project_banner_html(entry)}\n커밋할 변경 사항이 없습니다.",
+                is_html=True,
             )
             return
 
@@ -837,13 +1158,23 @@ class VibeBot:
             {"kind": "confirm_push", "alias": entry.alias, "commit_msg": commit_message}
         )
         msg_header = f"커밋 메시지 ({source_label})" if source_label else "커밋 메시지"
-        text = (
+        status_block = summary.status_short.strip() or "(없음)"
+        plain_text = (
             f"{format_project_banner(entry)}\n"
             f"[Commit & Push 최종 확인]\n"
             f"브랜치: {summary.branch}\n"
             f"{msg_header}: {commit_message}\n\n"
             "대상 파일 (git status --short):\n"
-            f"{summary.status_short.strip() or '(없음)'}\n\n"
+            f"{status_block}\n\n"
+            "5분 내에 확인을 누르면 git add -A, commit, push를 실행합니다."
+        )
+        html_text = (
+            f"{format_project_banner_html(entry)}\n"
+            f"{bold_html('[Commit & Push 최종 확인]')}\n"
+            f"브랜치: {escape_html(summary.branch)}\n"
+            f"{escape_html(msg_header)}: {escape_html(commit_message)}\n\n"
+            f"{bold_html('대상 파일 (git status --short):')}\n"
+            f"{escape_html(status_block)}\n\n"
             "5분 내에 확인을 누르면 git add -A, commit, push를 실행합니다."
         )
         markup = InlineKeyboardMarkup(
@@ -866,7 +1197,8 @@ class VibeBot:
         await self._send_long_text(
             context,
             chat_id,
-            text,
+            plain_text,
+            html_text=html_text,
             filename_prefix=f"confirm_push_{entry.alias}",
             reply_markup=markup,
         )
@@ -880,24 +1212,38 @@ class VibeBot:
         summary = await self.git.get_project_summary(entry.path)
         if not summary.is_repo:
             await self._send_message(
-                context.bot, chat_id, f"{format_project_banner(entry)}\n{summary.error}"
+                context.bot,
+                chat_id,
+                f"{format_project_banner_html(entry)}\n{escape_html(summary.error)}",
+                is_html=True,
             )
             return
         if summary.is_clean:
             await self._send_message(
                 context.bot,
                 chat_id,
-                f"{format_project_banner(entry)}\n되돌릴 변경 사항이 없습니다.",
+                f"{format_project_banner_html(entry)}\n되돌릴 변경 사항이 없습니다.",
+                is_html=True,
             )
             return
 
         token = self.tokens.create({"kind": "confirm_revert", "alias": entry.alias})
-        text = (
+        status_block = summary.status_short.strip() or "(없음)"
+        plain_text = (
             f"{format_project_banner(entry)}\n"
             f"[변경 취소 최종 확인]\n"
             f"브랜치: {summary.branch}\n\n"
             "보관(되돌리기) 대상 파일 (수정 및 신규 파일):\n"
-            f"{summary.status_short.strip() or '(없음)'}\n\n"
+            f"{status_block}\n\n"
+            "git stash push -u 로 안전하게 보관하며 로컬에서 복구 가능합니다.\n"
+            "5분 내에 확인을 눌러 진행하세요."
+        )
+        html_text = (
+            f"{format_project_banner_html(entry)}\n"
+            f"{bold_html('[변경 취소 최종 확인]')}\n"
+            f"브랜치: {escape_html(summary.branch)}\n\n"
+            f"{bold_html('보관(되돌리기) 대상 파일 (수정 및 신규 파일):')}\n"
+            f"{escape_html(status_block)}\n\n"
             "git stash push -u 로 안전하게 보관하며 로컬에서 복구 가능합니다.\n"
             "5분 내에 확인을 눌러 진행하세요."
         )
@@ -913,7 +1259,8 @@ class VibeBot:
         await self._send_long_text(
             context,
             chat_id,
-            text,
+            plain_text,
+            html_text=html_text,
             filename_prefix=f"confirm_revert_{entry.alias}",
             reply_markup=markup,
         )
@@ -935,7 +1282,8 @@ class VibeBot:
             await self._send_message(
                 context.bot,
                 chat_id,
-                f"{format_project_banner(entry)}\n[진행 중] 경과 {elapsed_sec}초",
+                f"{format_project_banner_html(entry)}\n{bold_html('[진행 중]')} 경과 {elapsed_sec}초",
+                is_html=True,
             )
 
         logger.info(
@@ -968,7 +1316,8 @@ class VibeBot:
             await self._send_message(
                 context.bot,
                 chat_id,
-                f"[실행 오류] {entry.name} ({entry.alias}): {exc}",
+                f"{bold_html('[실행 오류]')} {format_project_label_html(entry)}: {escape_html(str(exc))}",
+                is_html=True,
             )
             return
 
@@ -993,40 +1342,63 @@ class VibeBot:
 
         diff_stat = await self.git.get_diff_stat(entry.path)
         elapsed_label = f"{result.elapsed_sec:.1f}초"
+        label_plain = entry.display_label
+        label_html = format_project_label_html(entry)
 
         if result.aborted:
-            status_line = f"[중단됨] {entry.name} ({entry.alias}) — {elapsed_label}"
+            status_line = f"[중단됨] {label_plain} — {elapsed_label}"
+            status_line_html = f"{bold_html('[중단됨]')} {label_html} — {elapsed_label}"
         elif result.timed_out:
             status_line = (
-                f"[타임아웃] {entry.name} ({entry.alias}) — "
+                f"[타임아웃] {label_plain} — "
+                f"{self.config.default_timeout_sec}초 초과로 종료됨"
+            )
+            status_line_html = (
+                f"{bold_html('[타임아웃]')} {label_html} — "
                 f"{self.config.default_timeout_sec}초 초과로 종료됨"
             )
         elif result.permission_blocked:
-            status_line = (
-                f"[권한 차단] {entry.name} ({entry.alias}) — {elapsed_label}\n"
+            perm_guide = (
                 "도구 권한 승인이 필요해 작업이 중단되었습니다.\n"
                 "Windows 10에서는 .env에 AGY_MODE=accept-edits "
                 "(터미널 명령까지 허용 시 AGY_SKIP_PERMISSIONS=true) 설정을 사용하세요."
             )
+            status_line = f"[권한 차단] {label_plain} — {elapsed_label}\n{perm_guide}"
+            status_line_html = (
+                f"{bold_html('[권한 차단]')} {label_html} — {elapsed_label}\n"
+                f"{escape_html(perm_guide)}"
+            )
         elif result.returncode == 0:
             mode_note = " (이전 대화 없음 -> 새 대화로 자동 전환)" if result.fallback_to_new else ""
-            status_line = f"[완료] {entry.name} ({entry.alias}) — {elapsed_label}{mode_note}"
-        else:
-            status_line = (
-                f"[실패 (exit={result.returncode})] {entry.name} ({entry.alias}) — {elapsed_label}"
+            status_line = f"[완료] {label_plain} — {elapsed_label}{mode_note}"
+            status_line_html = (
+                f"{bold_html('[완료]')} {label_html} — {elapsed_label}{escape_html(mode_note)}"
             )
+        else:
+            fail_tag = f"[실패 (exit={result.returncode})]"
+            status_line = f"{fail_tag} {label_plain} — {elapsed_label}"
+            status_line_html = f"{bold_html(fail_tag)} {label_html} — {elapsed_label}"
 
         body_parts = [format_project_banner(entry), status_line]
+        html_parts = [format_project_banner_html(entry), status_line_html]
         if result.output:
             body_parts.append("\n[agy 응답]\n" + result.output)
+            html_parts.append(
+                f"\n{bold_html('[agy 응답]')}\n" + format_rich_text_to_html(result.output)
+            )
         if result.stderr and (result.returncode != 0 or not result.output):
             body_parts.append("\n[stderr]\n" + result.stderr)
+            html_parts.append(f"\n{bold_html('[stderr]')}\n" + escape_html(result.stderr))
         body_parts.append("\n[변경 요약]\n" + diff_stat)
+        html_parts.append(
+            f"\n{bold_html('[변경 요약]')}\n" + format_diff_text_to_html(diff_stat)
+        )
 
         await self._send_long_text(
             context,
             chat_id,
             "\n".join(body_parts),
+            html_text="\n".join(html_parts),
             filename_prefix=f"agy_{entry.alias}",
             reply_markup=self._build_done_keyboard(entry),
         )
@@ -1057,14 +1429,20 @@ class VibeBot:
             return
         selected_alias = self.state.selected_alias
         selected_entry = self.projects.get(selected_alias) if selected_alias else None
-        title_line = f"\n별칭: {entry.title}" if entry.title else ""
+        title_line = f"\n별칭: {bold_html(entry.title)}" if entry.title else ""
         await self._send_message(
             context.bot,
             chat_id,
-            f"프로젝트를 등록했습니다.\n표시 이름: {entry.display_label}{title_line}\nID: {entry.alias}\n경로: {entry.path}",
+            (
+                f"{bold_html('[프로젝트 등록 완료]')}\n"
+                f"표시 이름: {format_project_label_html(entry)}{title_line}\n"
+                f"폴더명: {bold_html(entry.folder_name)} (ID: {escape_html(entry.alias)})\n"
+                f"경로: {escape_html(entry.path)}"
+            ),
             reply_markup=self._build_main_menu_keyboard(
                 self.projects.list_projects(), selected_entry, self.state.recent_aliases
             ),
+            is_html=True,
         )
 
     async def cmd_title(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1080,9 +1458,9 @@ class VibeBot:
             await self._send_message(context.bot, chat_id, str(exc))
             return
         msg = (
-            f"{format_project_banner(entry)}\n"
+            f"{format_project_banner_html(entry)}\n"
             + (
-                f"별칭을 저장했습니다: {entry.title}\n목록 표시: {entry.display_label}"
+                f"별칭을 저장했습니다: {bold_html(entry.title)}\n목록 표시: {format_project_label_html(entry)}"
                 if entry.title
                 else "별칭을 삭제했습니다."
             )
@@ -1094,6 +1472,7 @@ class VibeBot:
             reply_markup=self._build_project_keyboard(
                 entry, self.state.is_new_session_armed(entry.alias)
             ),
+            is_html=True,
         )
 
     async def cmd_del(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1118,9 +1497,12 @@ class VibeBot:
             context.bot,
             chat_id,
             (
-                f"목록에서 제거했습니다 (로컬 폴더는 유지됨).\n"
-                f"별칭: {removed.alias}\n경로: {removed.path}"
+                f"{bold_html('[프로젝트 제거 완료]')} (로컬 폴더는 유지됨)\n"
+                f"표시 이름: {format_project_label_html(removed)}\n"
+                f"폴더명: {bold_html(removed.folder_name)} (ID: {escape_html(removed.alias)})\n"
+                f"경로: {escape_html(removed.path)}"
             ),
+            is_html=True,
         )
 
     async def cmd_reload(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1138,10 +1520,11 @@ class VibeBot:
         await self._send_message(
             context.bot,
             chat_id,
-            f"projects.json을 다시 불러왔습니다. (등록 {len(loaded)}개)",
+            f"{bold_html('[프로젝트 목록 갱신]')} projects.json을 다시 불러왔습니다. (등록 {len(loaded)}개)",
             reply_markup=self._build_main_menu_keyboard(
                 loaded, selected_entry, self.state.recent_aliases
             ),
+            is_html=True,
         )
 
     async def cmd_config(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1149,7 +1532,12 @@ class VibeBot:
             return
         chat_id = update.effective_chat.id  # type: ignore[union-attr]
         logger.info("[TG IN] CMD chat=%s | /config", chat_id)
-        await self._send_message(context.bot, chat_id, self.config.safe_summary())
+        await self._send_message(
+            context.bot,
+            chat_id,
+            format_rich_text_to_html(self.config.safe_summary()),
+            is_html=True,
+        )
 
     async def cmd_cancel(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_allowed_update(update):
@@ -1211,7 +1599,12 @@ class VibeBot:
             await self._send_all_git_status(context, chat_id)
             return
         if data == "menu:cfg":
-            await self._send_message(context.bot, chat_id, self.config.safe_summary())
+            await self._send_message(
+                context.bot,
+                chat_id,
+                format_rich_text_to_html(self.config.safe_summary()),
+                is_html=True,
+            )
             return
 
         if data.startswith("proj:"):
@@ -1267,8 +1660,13 @@ class VibeBot:
             await self._send_message(
                 context.bot,
                 chat_id,
-                f"프로젝트 {action} 완료: {entry.name} ({entry.alias})\n경로: {entry.path}",
+                (
+                    f"{bold_html(f'[프로젝트 {action} 완료]')} {format_project_label_html(entry)} (ID: {escape_html(entry.alias)})\n"
+                    f"폴더명: {bold_html(entry.folder_name)}\n"
+                    f"경로: {escape_html(entry.path)}"
+                ),
                 reply_markup=reg_markup,
+                is_html=True,
             )
             await self._send_scan_list(context, chat_id)
             return
@@ -1293,41 +1691,49 @@ class VibeBot:
                     context,
                     chat_id,
                     f"{format_project_banner(entry)}\n[Diff 상세]\n\n{detail}",
+                    html_text=(
+                        f"{format_project_banner_html(entry)}\n"
+                        f"{bold_html('[Diff 상세]')}\n\n"
+                        f"{format_diff_text_to_html(detail)}"
+                    ),
                     filename_prefix=f"diff_{entry.alias}",
                     reply_markup=self._build_done_keyboard(entry),
                 )
                 return
             if action in ("title", "desc"):
                 self.chat_state.set_awaiting_title(entry.alias)
-                current_title = entry.title or "(미설정)"
+                current_title_html = bold_html(entry.title) if entry.title else "(미설정)"
                 await self._send_message(
                     context.bot,
                     chat_id,
                     (
-                        f"{format_project_banner(entry)}\n"
-                        f"[별칭 설정]\n현재 별칭: {current_title}\n"
-                        f"폴더명: {entry.folder_name}\n\n"
+                        f"{format_project_banner_html(entry)}\n"
+                        f"{bold_html('[별칭 설정]')}\n"
+                        f"현재 별칭: {current_title_html}\n"
+                        f"폴더명: {bold_html(entry.folder_name)}\n\n"
                         f"목록에 먼저 표시할 짧은 별칭을 {MAX_TITLE_LEN}자 이내로 입력하세요.\n"
                         "(별칭 삭제: - / 취소: /cancel)"
                     ),
+                    is_html=True,
                 )
                 return
             if action == "new":
                 armed = not self.state.is_new_session_armed(entry.alias)
                 self.state.set_new_session_armed(entry.alias, armed)
                 msg = (
-                    f"{format_project_banner(entry)}\n"
+                    f"{format_project_banner_html(entry)}\n"
                     "다음 1회 실행을 새 대화 모드로 전환했습니다.\n"
                     "실행 시 루트의 HANDOFF.md / GEMINI.md가 있으면 먼저 읽도록 안내하며, "
                     "완료 후 자동으로 이어가기 모드(-c)로 복귀합니다."
                     if armed
-                    else f"{format_project_banner(entry)}\n새 대화 예약을 해제하고 이어가기 모드(-c)로 유지합니다."
+                    else f"{format_project_banner_html(entry)}\n새 대화 예약을 해제하고 이어가기 모드(-c)로 유지합니다."
                 )
                 await self._send_message(
                     context.bot,
                     chat_id,
                     msg,
                     reply_markup=self._build_project_keyboard(entry, armed),
+                    is_html=True,
                 )
                 return
             if action == "push":
@@ -1335,7 +1741,8 @@ class VibeBot:
                     await self._send_message(
                         context.bot,
                         chat_id,
-                        f"{format_project_banner(entry)}\n작업이 실행 중입니다. 완료 후 시도하세요.",
+                        f"{format_project_banner_html(entry)}\n작업이 실행 중입니다. 완료 후 시도하세요.",
+                        is_html=True,
                     )
                     return
                 await self._prompt_commit_options(context, chat_id, entry)
@@ -1345,7 +1752,8 @@ class VibeBot:
                     await self._send_message(
                         context.bot,
                         chat_id,
-                        f"{format_project_banner(entry)}\n작업이 실행 중입니다. 완료 후 시도하세요.",
+                        f"{format_project_banner_html(entry)}\n작업이 실행 중입니다. 완료 후 시도하세요.",
+                        is_html=True,
                     )
                     return
                 await self._send_revert_confirmation(context, chat_id, entry)
@@ -1384,13 +1792,15 @@ class VibeBot:
                     await self._send_message(
                         context.bot,
                         chat_id,
-                        f"{format_project_banner(entry)}\n작업이 실행 중입니다. 완료 후 시도하세요.",
+                        f"{format_project_banner_html(entry)}\n작업이 실행 중입니다. 완료 후 시도하세요.",
+                        is_html=True,
                     )
                     return
                 await self._send_message(
                     context.bot,
                     chat_id,
-                    f"{format_project_banner(entry)}\n[커밋 메시지 생성 중] agy가 변경 사항을 분석하고 있습니다...",
+                    f"{format_project_banner_html(entry)}\n{bold_html('[커밋 메시지 생성 중]')} agy가 변경 사항을 분석하고 있습니다...",
+                    is_html=True,
                 )
                 context.application.create_task(
                     self._execute_commit_msg_generation(context, chat_id, entry)
@@ -1402,11 +1812,12 @@ class VibeBot:
                     context.bot,
                     chat_id,
                     (
-                        f"{format_project_banner(entry)}\n"
+                        f"{format_project_banner_html(entry)}\n"
                         "커밋 메시지를 텍스트로 입력하세요.\n"
                         "다음 메시지 1회는 agy 실행이 아닌 커밋 메시지로 사용됩니다. "
                         "취소하려면 /cancel 을 입력하세요."
                     ),
+                    is_html=True,
                 )
                 return
 
@@ -1426,8 +1837,13 @@ class VibeBot:
             entry = self.projects.get(str(payload.get("alias", "")))
             if decision == "no":
                 label = "Commit & Push" if kind == "confirm_push" else "변경 취소"
-                prefix = f"{format_project_banner(entry)}\n" if entry else ""
-                await self._send_message(context.bot, chat_id, f"{prefix}{label} 작업을 취소했습니다.")
+                prefix = f"{format_project_banner_html(entry)}\n" if entry else ""
+                await self._send_message(
+                    context.bot,
+                    chat_id,
+                    f"{prefix}{escape_html(label)} 작업을 취소했습니다.",
+                    is_html=True,
+                )
                 return
             if entry is None:
                 await self._send_message(context.bot, chat_id, "프로젝트를 찾을 수 없습니다.")
@@ -1437,13 +1853,15 @@ class VibeBot:
                     await self._send_message(
                         context.bot,
                         chat_id,
-                        f"{format_project_banner(entry)}\n작업이 실행 중입니다. 완료 후 시도하세요.",
+                        f"{format_project_banner_html(entry)}\n작업이 실행 중입니다. 완료 후 시도하세요.",
+                        is_html=True,
                     )
                     return
                 await self._send_message(
                     context.bot,
                     chat_id,
-                    f"{format_project_banner(entry)}\n[커밋 메시지 재생성 중] agy가 변경 사항을 분석하고 있습니다...",
+                    f"{format_project_banner_html(entry)}\n{bold_html('[커밋 메시지 재생성 중]')} agy가 변경 사항을 분석하고 있습니다...",
+                    is_html=True,
                 )
                 context.application.create_task(
                     self._execute_commit_msg_generation(context, chat_id, entry)
@@ -1455,11 +1873,12 @@ class VibeBot:
                     context.bot,
                     chat_id,
                     (
-                        f"{format_project_banner(entry)}\n"
+                        f"{format_project_banner_html(entry)}\n"
                         "커밋 메시지를 텍스트로 입력하세요.\n"
                         "다음 메시지 1회는 agy 실행이 아닌 커밋 메시지로 사용됩니다. "
                         "취소하려면 /cancel 을 입력하세요."
                     ),
+                    is_html=True,
                 )
                 return
             if decision != "ok":
@@ -1483,7 +1902,10 @@ class VibeBot:
                     )
             except ProjectBusyError as exc:
                 await self._send_message(
-                    context.bot, chat_id, f"{format_project_banner(entry)}\n{exc}"
+                    context.bot,
+                    chat_id,
+                    f"{format_project_banner_html(entry)}\n{escape_html(str(exc))}",
+                    is_html=True,
                 )
                 return
 
@@ -1492,10 +1914,16 @@ class VibeBot:
                 + res.message
                 + (f"\n\n{res.detail}" if res.detail else "")
             )
+            html_body = (
+                f"{format_project_banner_html(entry)}\n"
+                + bold_html(res.message)
+                + (f"\n\n{escape_html(res.detail)}" if res.detail else "")
+            )
             await self._send_long_text(
                 context,
                 chat_id,
                 body,
+                html_text=html_body,
                 filename_prefix=f"git_{entry.alias}",
                 reply_markup=self._build_project_keyboard(
                     entry, self.state.is_new_session_armed(entry.alias)
@@ -1582,12 +2010,13 @@ class VibeBot:
             await self._send_message(
                 context.bot,
                 chat_id,
-                f"{format_project_banner(entry)}\n"
+                f"{format_project_banner_html(entry)}\n"
                 + (
-                    f"별칭을 저장했습니다: {entry.title}\n목록 표시: {entry.display_label}"
+                    f"별칭을 저장했습니다: {bold_html(entry.title)}\n목록 표시: {format_project_label_html(entry)}"
                     if entry.title
                     else "별칭을 삭제했습니다."
                 ),
+                is_html=True,
             )
             await self._send_project_detail(context, chat_id, entry)
             return
@@ -1621,7 +2050,8 @@ class VibeBot:
             await self._send_message(
                 context.bot,
                 chat_id,
-                f"프로젝트 '{entry.name}'에서 이미 다른 작업이 실행 중입니다.",
+                f"프로젝트 {format_project_label_html(entry)}에서 이미 다른 작업이 실행 중입니다.",
+                is_html=True,
             )
             return
 
@@ -1639,10 +2069,10 @@ class VibeBot:
             context.bot,
             chat_id,
             (
-                f"{format_project_banner(entry)}\n"
-                f"[실행 중]\n"
-                f"대화 모드: {conv_label}\n"
-                f"{mode_line}\n"
+                f"{format_project_banner_html(entry)}\n"
+                f"{bold_html('[실행 중]')}\n"
+                f"대화 모드: {escape_html(conv_label)}\n"
+                f"{escape_html(mode_line)}\n"
                 f"타임아웃: {self.config.default_timeout_sec}초"
             ),
             reply_markup=InlineKeyboardMarkup(
@@ -1655,6 +2085,7 @@ class VibeBot:
                     ],
                 ]
             ),
+            is_html=True,
         )
 
         # Schedule as a background task so [강제 중단] callback stays responsive
@@ -1679,8 +2110,8 @@ class VibeBot:
         if self.config.notify_lifecycle:
             title = "[vibe-bot 재시작 완료]" if restarted else "[vibe-bot 시작]"
             lines = [
-                title,
-                f"- AGY_MODE: {self.config.effective_agy_mode_label()}",
+                bold_html(title),
+                f"- AGY_MODE: {escape_html(self.config.effective_agy_mode_label())}",
                 f"- AGY_SKIP_PERMISSIONS: {'true (권한 자동 승인)' if self.config.agy_skip_permissions else 'false'}",
                 f"- 등록 프로젝트: {len(self.projects.list_projects())}개",
                 f"- RUN_IN_BACKGROUND: {'true' if self.config.run_in_background else 'false'}",
@@ -1688,7 +2119,9 @@ class VibeBot:
             ]
             text = "\n".join(lines)
             try:
-                await self._send_message(app.bot, self.config.allowed_chat_id, text)
+                await self._send_message(
+                    app.bot, self.config.allowed_chat_id, text, is_html=True
+                )
             except Exception:
                 logger.exception("시작/재시작 텔레그램 알림 전송 실패")
 
@@ -1762,8 +2195,13 @@ class VibeBot:
                         await self._send_message(
                             app.bot,
                             self.config.allowed_chat_id,
-                            f"[자동 재시작 보류]\n감지 파일: {names}\n사유: {err}\n"
-                            "오류를 수정해 저장하면 다시 자동으로 재시작합니다.",
+                            (
+                                f"{bold_html('[자동 재시작 보류]')}\n"
+                                f"감지 파일: {escape_html(names)}\n"
+                                f"사유: {escape_html(err)}\n"
+                                "오류를 수정해 저장하면 다시 자동으로 재시작합니다."
+                            ),
+                            is_html=True,
                         )
                     except Exception:
                         logger.exception("자동 재시작 보류 알림 전송 실패")
@@ -1791,9 +2229,11 @@ class VibeBot:
                 if self.exit_code == EXIT_CODE_RESTART
                 else "[vibe-bot 종료]"
             )
-            text = f"{title}\n사유: {self.shutdown_reason}"
+            text = f"{bold_html(title)}\n사유: {escape_html(self.shutdown_reason)}"
             try:
-                await self._send_message(app.bot, self.config.allowed_chat_id, text)
+                await self._send_message(
+                    app.bot, self.config.allowed_chat_id, text, is_html=True
+                )
             except Exception:
                 logger.exception("종료/재시작 텔레그램 알림 전송 실패")
 
