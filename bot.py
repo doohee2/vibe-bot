@@ -35,7 +35,8 @@ from config import (
     ProjectStore,
     StateStore,
     load_config,
-    parse_add_command_args,
+    parse_add_command_with_desc,
+    parse_desc_command_args,
     validate_env_file,
 )
 from git_helper import GitHelper, suggest_commit_message
@@ -206,11 +207,22 @@ class ActionTokenStore:
         self._tokens.pop(token, None)
 
 
+def format_project_banner(entry: ProjectEntry) -> str:
+    """Prominent plain-text header banner shown at the top of project messages."""
+    bar = "━━━━━━━━━━━━━━━━━━━━"
+    lines = [bar, f"[ {entry.name} ] ({entry.alias})"]
+    if entry.description:
+        lines.append(f"설명: {entry.description}")
+    lines.append(bar)
+    return "\n".join(lines)
+
+
 class ChatStateManager:
-    """Tracks chat input state: IDLE or AWAITING_COMMIT_MSG."""
+    """Tracks chat input state: IDLE, AWAITING_COMMIT_MSG, or AWAITING_PROJECT_DESC."""
 
     IDLE = "IDLE"
     AWAITING_COMMIT_MSG = "AWAITING_COMMIT_MSG"
+    AWAITING_PROJECT_DESC = "AWAITING_PROJECT_DESC"
 
     def __init__(self) -> None:
         self._state: str = self.IDLE
@@ -221,6 +233,10 @@ class ChatStateManager:
 
     def set_awaiting_commit(self, alias: str) -> None:
         self._state = self.AWAITING_COMMIT_MSG
+        self._target_alias = alias
+
+    def set_awaiting_desc(self, alias: str) -> None:
+        self._state = self.AWAITING_PROJECT_DESC
         self._target_alias = alias
 
     def clear(self) -> None:
@@ -366,8 +382,26 @@ class VibeBot:
         )
 
     @staticmethod
-    def _build_main_menu_keyboard(projects: list[ProjectEntry]) -> InlineKeyboardMarkup:
+    def _build_project_banner_row(
+        entry: ProjectEntry, prefix: str = "프로젝트"
+    ) -> list[InlineKeyboardButton]:
+        label = entry.name if len(entry.name) <= 20 else entry.name[:17] + "..."
+        return [
+            InlineKeyboardButton(
+                f"{prefix}: [ {label} ] 기본 정보",
+                callback_data=make_callback_data("proj", entry.alias),
+            )
+        ]
+
+    @classmethod
+    def _build_main_menu_keyboard(
+        cls,
+        projects: list[ProjectEntry],
+        selected_entry: ProjectEntry | None = None,
+    ) -> InlineKeyboardMarkup:
         rows: list[list[InlineKeyboardButton]] = []
+        if selected_entry is not None:
+            rows.append(cls._build_project_banner_row(selected_entry, prefix="현재 선택"))
         for entry in projects:
             rows.append(
                 [
@@ -388,26 +422,35 @@ class VibeBot:
         )
         return InlineKeyboardMarkup(rows)
 
-    @staticmethod
-    def _build_project_keyboard(alias: str, new_armed: bool) -> InlineKeyboardMarkup:
+    @classmethod
+    def _build_project_keyboard(
+        cls, entry: ProjectEntry, new_armed: bool
+    ) -> InlineKeyboardMarkup:
+        alias = entry.alias
         new_label = "새 대화 해제" if new_armed else "새 대화 전환"
         return InlineKeyboardMarkup(
             [
+                cls._build_project_banner_row(entry),
                 [
                     InlineKeyboardButton("상태", callback_data=make_callback_data("act:status", alias)),
                     InlineKeyboardButton("Diff 보기", callback_data=make_callback_data("act:diff", alias)),
                 ],
                 [
                     InlineKeyboardButton(new_label, callback_data=make_callback_data("act:new", alias)),
+                    InlineKeyboardButton("설명 설정", callback_data=make_callback_data("act:desc", alias)),
+                ],
+                [
                     InlineKeyboardButton("프로젝트 목록", callback_data=make_callback_data("menu", "list")),
                 ],
             ]
         )
 
-    @staticmethod
-    def _build_done_keyboard(alias: str) -> InlineKeyboardMarkup:
+    @classmethod
+    def _build_done_keyboard(cls, entry: ProjectEntry) -> InlineKeyboardMarkup:
+        alias = entry.alias
         return InlineKeyboardMarkup(
             [
+                cls._build_project_banner_row(entry),
                 [
                     InlineKeyboardButton("Diff 상세", callback_data=make_callback_data("act:diff", alias)),
                     InlineKeyboardButton("Commit & Push", callback_data=make_callback_data("act:push", alias)),
@@ -485,19 +528,29 @@ class VibeBot:
 
     async def _send_main_menu(self, context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> None:
         projects = self.projects.list_projects()
-        selected = self.state.selected_alias or "(없음)"
+        selected_alias = self.state.selected_alias
+        selected_entry = self.projects.get(selected_alias) if selected_alias else None
         if projects:
-            header = f"[프로젝트 목록] 등록 {len(projects)}개 / 현재 선택: {selected}"
+            lines: list[str] = []
+            if selected_entry is not None:
+                lines.append(format_project_banner(selected_entry))
+                lines.append("")
+            lines.append(f"[프로젝트 목록] 등록 {len(projects)}개")
+            for p in projects:
+                mark = " (선택됨)" if selected_entry and p.alias == selected_entry.alias else ""
+                desc = f" — {p.description}" if p.description else ""
+                lines.append(f"- {p.name} ({p.alias}){mark}{desc}")
+            header = "\n".join(lines)
         else:
             header = (
                 "[프로젝트 목록] 등록된 프로젝트가 없습니다.\n"
-                "[폴더 스캔] 버튼이나 /add <별칭> <폴더경로> 로 추가하세요."
+                "[폴더 스캔] 버튼이나 /add <별칭> <폴더경로> [| 설명] 으로 추가하세요."
             )
         await self._send_message(
             context.bot,
             chat_id,
             header,
-            reply_markup=self._build_main_menu_keyboard(projects),
+            reply_markup=self._build_main_menu_keyboard(projects, selected_entry),
         )
 
     async def _send_project_detail(
@@ -512,7 +565,8 @@ class VibeBot:
         mode_text = "새 대화(다음 1회)" if new_armed else "이어가기(-c)"
         busy_text = "실행 중" if self.lock_manager.is_busy(entry.path) else "대기"
         lines = [
-            f"[프로젝트] {entry.name} ({entry.alias})",
+            format_project_banner(entry),
+            f"설명: {entry.description or '(미설정 — [설명 설정] 또는 /desc 명령)'}",
             f"경로: {entry.path}",
             f"상태: {busy_text} / 대화 모드: {mode_text} / AGY_MODE: {self.config.effective_agy_mode_label()}",
             "",
@@ -525,7 +579,7 @@ class VibeBot:
             chat_id,
             "\n".join(lines),
             filename_prefix=f"status_{entry.alias}",
-            reply_markup=self._build_project_keyboard(entry.alias, new_armed),
+            reply_markup=self._build_project_keyboard(entry, new_armed),
         )
 
     async def _send_scan_list(self, context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> None:
@@ -615,10 +669,16 @@ class VibeBot:
     ) -> None:
         summary = await self.git.get_project_summary(entry.path)
         if not summary.is_repo:
-            await self._send_message(context.bot, chat_id, summary.error)
+            await self._send_message(
+                context.bot, chat_id, f"{format_project_banner(entry)}\n{summary.error}"
+            )
             return
         if summary.is_clean:
-            await self._send_message(context.bot, chat_id, "커밋할 변경 사항이 없습니다.")
+            await self._send_message(
+                context.bot,
+                chat_id,
+                f"{format_project_banner(entry)}\n커밋할 변경 사항이 없습니다.",
+            )
             return
 
         default_msg = suggest_commit_message(self.state.get_last_prompt(entry.alias))
@@ -626,16 +686,23 @@ class VibeBot:
             {"kind": "commit_choice", "alias": entry.alias, "default_msg": default_msg}
         )
         text = (
-            f"[Commit & Push 준비] {entry.name} ({entry.alias})\n"
+            f"{format_project_banner(entry)}\n"
+            f"[Commit & Push 준비]\n"
             f"브랜치: {summary.branch}\n"
-            f"제안 커밋 메시지: {default_msg}\n\n"
-            "진행 방식을 선택하세요."
+            f"제안 기본 메시지: {default_msg}\n\n"
+            "커밋 메시지 방식을 선택하세요."
         )
         markup = InlineKeyboardMarkup(
             [
+                self._build_project_banner_row(entry),
                 [
                     InlineKeyboardButton(
                         "기본 메시지로 진행", callback_data=make_callback_data("cmsg:def", token)
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        "agy로 커밋 메시지 생성", callback_data=make_callback_data("cmsg:ai", token)
                     )
                 ],
                 [
@@ -652,38 +719,107 @@ class VibeBot:
         )
         await self._send_message(context.bot, chat_id, text, reply_markup=markup)
 
+    async def _execute_commit_msg_generation(
+        self,
+        context: ContextTypes.DEFAULT_TYPE,
+        chat_id: int,
+        entry: ProjectEntry,
+    ) -> None:
+        try:
+            await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+        except Exception:
+            pass
+
+        try:
+            diff_context = await self.git.get_commit_context(entry.path)
+            logger.info("[AGY COMMIT MSG START] proj=%s", entry.alias)
+            generated, err = await self.agy.generate_commit_message(
+                project=entry, diff_context=diff_context
+            )
+        except ProjectBusyError as exc:
+            await self._send_message(
+                context.bot, chat_id, f"{format_project_banner(entry)}\n{exc}"
+            )
+            return
+        except Exception as exc:
+            logger.exception("Unexpected error during commit message generation")
+            await self._send_message(
+                context.bot,
+                chat_id,
+                f"{format_project_banner(entry)}\n커밋 메시지 생성 중 오류: {exc}",
+            )
+            return
+
+        if not generated:
+            logger.warning("[AGY COMMIT MSG FAIL] proj=%s err=%s", entry.alias, err)
+            await self._send_message(
+                context.bot,
+                chat_id,
+                f"{format_project_banner(entry)}\n{err}\n다른 방식을 선택하세요.",
+            )
+            await self._prompt_commit_options(context, chat_id, entry)
+            return
+
+        logger.info(
+            "[AGY COMMIT MSG OK] proj=%s | %s",
+            entry.alias,
+            format_log_preview(generated, max_len=120),
+        )
+        await self._send_push_confirmation(
+            context, chat_id, entry, generated, source_label="agy 자동 생성"
+        )
+
     async def _send_push_confirmation(
         self,
         context: ContextTypes.DEFAULT_TYPE,
         chat_id: int,
         entry: ProjectEntry,
         commit_message: str,
+        *,
+        source_label: str = "",
     ) -> None:
         summary = await self.git.get_project_summary(entry.path)
         if not summary.is_repo:
-            await self._send_message(context.bot, chat_id, summary.error)
+            await self._send_message(
+                context.bot, chat_id, f"{format_project_banner(entry)}\n{summary.error}"
+            )
             return
         if summary.is_clean:
-            await self._send_message(context.bot, chat_id, "커밋할 변경 사항이 없습니다.")
+            await self._send_message(
+                context.bot,
+                chat_id,
+                f"{format_project_banner(entry)}\n커밋할 변경 사항이 없습니다.",
+            )
             return
 
         token = self.tokens.create(
             {"kind": "confirm_push", "alias": entry.alias, "commit_msg": commit_message}
         )
+        msg_header = f"커밋 메시지 ({source_label})" if source_label else "커밋 메시지"
         text = (
-            f"[Commit & Push 최종 확인] {entry.name} ({entry.alias})\n"
+            f"{format_project_banner(entry)}\n"
+            f"[Commit & Push 최종 확인]\n"
             f"브랜치: {summary.branch}\n"
-            f"커밋 메시지: {commit_message}\n\n"
+            f"{msg_header}: {commit_message}\n\n"
             "대상 파일 (git status --short):\n"
             f"{summary.status_short.strip() or '(없음)'}\n\n"
             "5분 내에 확인을 누르면 git add -A, commit, push를 실행합니다."
         )
         markup = InlineKeyboardMarkup(
             [
+                self._build_project_banner_row(entry),
                 [
                     InlineKeyboardButton("확인", callback_data=make_callback_data("cfm:ok", token)),
                     InlineKeyboardButton("취소", callback_data=make_callback_data("cfm:no", token)),
-                ]
+                ],
+                [
+                    InlineKeyboardButton(
+                        "agy로 다시 생성", callback_data=make_callback_data("cfm:regen", token)
+                    ),
+                    InlineKeyboardButton(
+                        "커밋 메시지 직접 입력", callback_data=make_callback_data("cfm:edit", token)
+                    ),
+                ],
             ]
         )
         await self._send_long_text(
@@ -702,15 +838,22 @@ class VibeBot:
     ) -> None:
         summary = await self.git.get_project_summary(entry.path)
         if not summary.is_repo:
-            await self._send_message(context.bot, chat_id, summary.error)
+            await self._send_message(
+                context.bot, chat_id, f"{format_project_banner(entry)}\n{summary.error}"
+            )
             return
         if summary.is_clean:
-            await self._send_message(context.bot, chat_id, "되돌릴 변경 사항이 없습니다.")
+            await self._send_message(
+                context.bot,
+                chat_id,
+                f"{format_project_banner(entry)}\n되돌릴 변경 사항이 없습니다.",
+            )
             return
 
         token = self.tokens.create({"kind": "confirm_revert", "alias": entry.alias})
         text = (
-            f"[변경 취소 최종 확인] {entry.name} ({entry.alias})\n"
+            f"{format_project_banner(entry)}\n"
+            f"[변경 취소 최종 확인]\n"
             f"브랜치: {summary.branch}\n\n"
             "보관(되돌리기) 대상 파일 (수정 및 신규 파일):\n"
             f"{summary.status_short.strip() or '(없음)'}\n\n"
@@ -719,10 +862,11 @@ class VibeBot:
         )
         markup = InlineKeyboardMarkup(
             [
+                self._build_project_banner_row(entry),
                 [
                     InlineKeyboardButton("확인", callback_data=make_callback_data("cfm:ok", token)),
                     InlineKeyboardButton("취소", callback_data=make_callback_data("cfm:no", token)),
-                ]
+                ],
             ]
         )
         await self._send_long_text(
@@ -750,7 +894,7 @@ class VibeBot:
             await self._send_message(
                 context.bot,
                 chat_id,
-                f"[진행 중] {entry.name} ({entry.alias}) — 경과 {elapsed_sec}초",
+                f"{format_project_banner(entry)}\n[진행 중] 경과 {elapsed_sec}초",
             )
 
         logger.info(
@@ -831,7 +975,7 @@ class VibeBot:
                 f"[실패 (exit={result.returncode})] {entry.name} ({entry.alias}) — {elapsed_label}"
             )
 
-        body_parts = [status_line]
+        body_parts = [format_project_banner(entry), status_line]
         if result.output:
             body_parts.append("\n[agy 응답]\n" + result.output)
         if result.stderr and (result.returncode != 0 or not result.output):
@@ -843,7 +987,7 @@ class VibeBot:
             chat_id,
             "\n".join(body_parts),
             filename_prefix=f"agy_{entry.alias}",
-            reply_markup=self._build_done_keyboard(entry.alias),
+            reply_markup=self._build_done_keyboard(entry),
         )
 
     # ------------------------------------------------------------------
@@ -865,16 +1009,50 @@ class VibeBot:
         raw_text = update.effective_message.text if update.effective_message else ""
         logger.info("[TG IN] CMD chat=%s | %s", chat_id, format_log_preview(raw_text))
         try:
-            alias, raw_path = parse_add_command_args(raw_text)
-            entry = self.projects.add(alias=alias, raw_path=raw_path)
+            alias, raw_path, description = parse_add_command_with_desc(raw_text)
+            entry = self.projects.add(alias=alias, raw_path=raw_path, description=description)
         except ValueError as exc:
             await self._send_message(context.bot, chat_id, str(exc))
             return
+        selected_alias = self.state.selected_alias
+        selected_entry = self.projects.get(selected_alias) if selected_alias else None
+        desc_line = f"\n설명: {entry.description}" if entry.description else ""
         await self._send_message(
             context.bot,
             chat_id,
-            f"프로젝트를 등록했습니다.\n별칭: {entry.alias}\n이름: {entry.name}\n경로: {entry.path}",
-            reply_markup=self._build_main_menu_keyboard(self.projects.list_projects()),
+            f"프로젝트를 등록했습니다.\n별칭: {entry.alias}\n이름: {entry.name}\n경로: {entry.path}{desc_line}",
+            reply_markup=self._build_main_menu_keyboard(
+                self.projects.list_projects(), selected_entry
+            ),
+        )
+
+    async def cmd_desc(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_allowed_update(update):
+            return
+        chat_id = update.effective_chat.id  # type: ignore[union-attr]
+        raw_text = update.effective_message.text if update.effective_message else ""
+        logger.info("[TG IN] CMD chat=%s | %s", chat_id, format_log_preview(raw_text))
+        try:
+            alias, description = parse_desc_command_args(raw_text)
+            entry = self.projects.update_description(alias, description)
+        except ValueError as exc:
+            await self._send_message(context.bot, chat_id, str(exc))
+            return
+        msg = (
+            f"{format_project_banner(entry)}\n"
+            + (
+                f"설명을 저장했습니다: {entry.description}"
+                if entry.description
+                else "설명을 삭제했습니다."
+            )
+        )
+        await self._send_message(
+            context.bot,
+            chat_id,
+            msg,
+            reply_markup=self._build_project_keyboard(
+                entry, self.state.is_new_session_armed(entry.alias)
+            ),
         )
 
     async def cmd_del(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -939,6 +1117,13 @@ class VibeBot:
                 context.bot,
                 chat_id,
                 "커밋 메시지 입력 대기를 취소했습니다. 일반 명령 모드로 복귀했습니다.",
+            )
+        elif state == ChatStateManager.AWAITING_PROJECT_DESC:
+            self.chat_state.clear()
+            await self._send_message(
+                context.bot,
+                chat_id,
+                "프로젝트 설명 입력 대기를 취소했습니다. 일반 명령 모드로 복귀했습니다.",
             )
         else:
             await self._send_message(context.bot, chat_id, "취소할 입력 대기 상태가 없습니다.")
@@ -1012,10 +1197,25 @@ class VibeBot:
                 await self._send_message(context.bot, chat_id, str(exc))
                 return
             action = "등록" if registered else "해제"
+            reg_markup = (
+                InlineKeyboardMarkup(
+                    [
+                        self._build_project_banner_row(entry),
+                        [
+                            InlineKeyboardButton(
+                                "설명 입력", callback_data=make_callback_data("act:desc", entry.alias)
+                            )
+                        ],
+                    ]
+                )
+                if registered
+                else None
+            )
             await self._send_message(
                 context.bot,
                 chat_id,
                 f"프로젝트 {action} 완료: {entry.name} ({entry.alias})\n경로: {entry.path}",
+                reply_markup=reg_markup,
             )
             await self._send_scan_list(context, chat_id)
             return
@@ -1039,26 +1239,41 @@ class VibeBot:
                 await self._send_long_text(
                     context,
                     chat_id,
-                    f"[Diff 상세] {entry.name} ({entry.alias})\n\n{detail}",
+                    f"{format_project_banner(entry)}\n[Diff 상세]\n\n{detail}",
                     filename_prefix=f"diff_{entry.alias}",
-                    reply_markup=self._build_done_keyboard(entry.alias),
+                    reply_markup=self._build_done_keyboard(entry),
+                )
+                return
+            if action == "desc":
+                self.chat_state.set_awaiting_desc(entry.alias)
+                current_desc = entry.description or "(없음)"
+                await self._send_message(
+                    context.bot,
+                    chat_id,
+                    (
+                        f"{format_project_banner(entry)}\n"
+                        f"[설명 설정]\n현재 설명: {current_desc}\n\n"
+                        "새 설명을 텍스트로 입력하세요.\n"
+                        "(설명 삭제: - / 취소: /cancel)"
+                    ),
                 )
                 return
             if action == "new":
                 armed = not self.state.is_new_session_armed(entry.alias)
                 self.state.set_new_session_armed(entry.alias, armed)
                 msg = (
-                    f"[{entry.name}] 다음 1회 실행을 새 대화 모드로 전환했습니다.\n"
+                    f"{format_project_banner(entry)}\n"
+                    "다음 1회 실행을 새 대화 모드로 전환했습니다.\n"
                     "실행 시 루트의 HANDOFF.md / GEMINI.md가 있으면 먼저 읽도록 안내하며, "
                     "완료 후 자동으로 이어가기 모드(-c)로 복귀합니다."
                     if armed
-                    else f"[{entry.name}] 새 대화 예약을 해제하고 이어가기 모드(-c)로 유지합니다."
+                    else f"{format_project_banner(entry)}\n새 대화 예약을 해제하고 이어가기 모드(-c)로 유지합니다."
                 )
                 await self._send_message(
                     context.bot,
                     chat_id,
                     msg,
-                    reply_markup=self._build_project_keyboard(entry.alias, armed),
+                    reply_markup=self._build_project_keyboard(entry, armed),
                 )
                 return
             if action == "push":
@@ -1066,7 +1281,7 @@ class VibeBot:
                     await self._send_message(
                         context.bot,
                         chat_id,
-                        f"'{entry.name}'에서 작업이 실행 중입니다. 완료 후 시도하세요.",
+                        f"{format_project_banner(entry)}\n작업이 실행 중입니다. 완료 후 시도하세요.",
                     )
                     return
                 await self._prompt_commit_options(context, chat_id, entry)
@@ -1076,7 +1291,7 @@ class VibeBot:
                     await self._send_message(
                         context.bot,
                         chat_id,
-                        f"'{entry.name}'에서 작업이 실행 중입니다. 완료 후 시도하세요.",
+                        f"{format_project_banner(entry)}\n작업이 실행 중입니다. 완료 후 시도하세요.",
                     )
                     return
                 await self._send_revert_confirmation(context, chat_id, entry)
@@ -1103,7 +1318,28 @@ class VibeBot:
                 return
             if choice == "def":
                 await self._send_push_confirmation(
-                    context, chat_id, entry, str(payload.get("default_msg", "Update via vibe-bot"))
+                    context,
+                    chat_id,
+                    entry,
+                    str(payload.get("default_msg", "Update via vibe-bot")),
+                    source_label="기본 제안",
+                )
+                return
+            if choice == "ai":
+                if self.lock_manager.is_busy(entry.path):
+                    await self._send_message(
+                        context.bot,
+                        chat_id,
+                        f"{format_project_banner(entry)}\n작업이 실행 중입니다. 완료 후 시도하세요.",
+                    )
+                    return
+                await self._send_message(
+                    context.bot,
+                    chat_id,
+                    f"{format_project_banner(entry)}\n[커밋 메시지 생성 중] agy가 변경 사항을 분석하고 있습니다...",
+                )
+                context.application.create_task(
+                    self._execute_commit_msg_generation(context, chat_id, entry)
                 )
                 return
             if choice == "cus":
@@ -1112,7 +1348,8 @@ class VibeBot:
                     context.bot,
                     chat_id,
                     (
-                        f"[{entry.name}] 커밋 메시지를 텍스트로 입력하세요.\n"
+                        f"{format_project_banner(entry)}\n"
+                        "커밋 메시지를 텍스트로 입력하세요.\n"
                         "다음 메시지 1회는 agy 실행이 아닌 커밋 메시지로 사용됩니다. "
                         "취소하려면 /cancel 을 입력하세요."
                     ),
@@ -1132,13 +1369,46 @@ class VibeBot:
                 )
                 return
             kind = payload.get("kind")
-            if decision != "ok":
-                label = "Commit & Push" if kind == "confirm_push" else "변경 취소"
-                await self._send_message(context.bot, chat_id, f"{label} 작업을 취소했습니다.")
-                return
             entry = self.projects.get(str(payload.get("alias", "")))
+            if decision == "no":
+                label = "Commit & Push" if kind == "confirm_push" else "변경 취소"
+                prefix = f"{format_project_banner(entry)}\n" if entry else ""
+                await self._send_message(context.bot, chat_id, f"{prefix}{label} 작업을 취소했습니다.")
+                return
             if entry is None:
                 await self._send_message(context.bot, chat_id, "프로젝트를 찾을 수 없습니다.")
+                return
+            if decision == "regen" and kind == "confirm_push":
+                if self.lock_manager.is_busy(entry.path):
+                    await self._send_message(
+                        context.bot,
+                        chat_id,
+                        f"{format_project_banner(entry)}\n작업이 실행 중입니다. 완료 후 시도하세요.",
+                    )
+                    return
+                await self._send_message(
+                    context.bot,
+                    chat_id,
+                    f"{format_project_banner(entry)}\n[커밋 메시지 재생성 중] agy가 변경 사항을 분석하고 있습니다...",
+                )
+                context.application.create_task(
+                    self._execute_commit_msg_generation(context, chat_id, entry)
+                )
+                return
+            if decision == "edit" and kind == "confirm_push":
+                self.chat_state.set_awaiting_commit(entry.alias)
+                await self._send_message(
+                    context.bot,
+                    chat_id,
+                    (
+                        f"{format_project_banner(entry)}\n"
+                        "커밋 메시지를 텍스트로 입력하세요.\n"
+                        "다음 메시지 1회는 agy 실행이 아닌 커밋 메시지로 사용됩니다. "
+                        "취소하려면 /cancel 을 입력하세요."
+                    ),
+                )
+                return
+            if decision != "ok":
                 return
             try:
                 if kind == "confirm_push":
@@ -1158,17 +1428,23 @@ class VibeBot:
                         res.success,
                     )
             except ProjectBusyError as exc:
-                await self._send_message(context.bot, chat_id, str(exc))
+                await self._send_message(
+                    context.bot, chat_id, f"{format_project_banner(entry)}\n{exc}"
+                )
                 return
 
-            body = res.message + (f"\n\n{res.detail}" if res.detail else "")
+            body = (
+                f"{format_project_banner(entry)}\n"
+                + res.message
+                + (f"\n\n{res.detail}" if res.detail else "")
+            )
             await self._send_long_text(
                 context,
                 chat_id,
                 body,
                 filename_prefix=f"git_{entry.alias}",
                 reply_markup=self._build_project_keyboard(
-                    entry.alias, self.state.is_new_session_armed(entry.alias)
+                    entry, self.state.is_new_session_armed(entry.alias)
                 ),
             )
             return
@@ -1227,7 +1503,29 @@ class VibeBot:
                     "대상 프로젝트를 찾을 수 없어 커밋 메시지 입력을 취소했습니다.",
                 )
                 return
-            await self._send_push_confirmation(context, chat_id, entry, user_text)
+            await self._send_push_confirmation(
+                context, chat_id, entry, user_text, source_label="직접 입력"
+            )
+            return
+
+        if state == ChatStateManager.AWAITING_PROJECT_DESC:
+            self.chat_state.clear()
+            try:
+                entry = self.projects.update_description(target_alias or "", user_text)
+            except ValueError as exc:
+                await self._send_message(context.bot, chat_id, str(exc))
+                return
+            await self._send_message(
+                context.bot,
+                chat_id,
+                f"{format_project_banner(entry)}\n"
+                + (
+                    f"설명을 저장했습니다: {entry.description}"
+                    if entry.description
+                    else "설명을 삭제했습니다."
+                ),
+            )
+            await self._send_project_detail(context, chat_id, entry)
             return
 
         selected_alias = self.state.selected_alias
@@ -1273,18 +1571,20 @@ class VibeBot:
             context.bot,
             chat_id,
             (
-                f"[실행 중] {entry.name} ({entry.alias})\n"
+                f"{format_project_banner(entry)}\n"
+                f"[실행 중]\n"
                 f"대화 모드: {conv_label}\n"
                 f"{mode_line}\n"
                 f"타임아웃: {self.config.default_timeout_sec}초"
             ),
             reply_markup=InlineKeyboardMarkup(
                 [
+                    self._build_project_banner_row(entry),
                     [
                         InlineKeyboardButton(
                             "강제 중단", callback_data=make_callback_data("stop", stop_token)
                         )
-                    ]
+                    ],
                 ]
             ),
         )
@@ -1467,6 +1767,7 @@ def build_application(bot: VibeBot) -> Application:
     )
     app.add_handler(CommandHandler(["start", "menu"], bot.cmd_start))
     app.add_handler(CommandHandler("add", bot.cmd_add))
+    app.add_handler(CommandHandler("desc", bot.cmd_desc))
     app.add_handler(CommandHandler("del", bot.cmd_del))
     app.add_handler(CommandHandler("reload", bot.cmd_reload))
     app.add_handler(CommandHandler("config", bot.cmd_config))

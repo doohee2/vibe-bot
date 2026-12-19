@@ -86,6 +86,37 @@ def is_permission_blocked_result(returncode: int | None, stdout: str, stderr: st
     return False
 
 
+def extract_generated_commit_message(raw_output: str, max_len: int = 100) -> str:
+    """Extract a single clean commit message line from agy output."""
+    cleaned = strip_ansi(raw_output or "").strip()
+    if not cleaned:
+        return ""
+    candidate = ""
+    for line in cleaned.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("```"):
+            continue
+        candidate = stripped
+        break
+    if not candidate:
+        return ""
+
+    for prefix in ("커밋 메시지:", "커밋메시지:", "commit message:", "- ", "* "):
+        if candidate.lower().startswith(prefix.lower()):
+            candidate = candidate[len(prefix) :].strip()
+    while len(candidate) >= 2 and candidate[0] == candidate[-1] and candidate[0] in {'"', "'", "`"}:
+        candidate = candidate[1:-1].strip()
+    candidate = re.sub(r"\s+", " ", candidate).strip()
+    if not candidate:
+        return ""
+    if len(candidate) > max_len:
+        cut = candidate[: max_len - 3].rstrip()
+        if " " in cut and len(cut) > max_len // 2:
+            cut = cut.rsplit(" ", 1)[0].rstrip()
+        return cut + "..."
+    return candidate
+
+
 def is_no_previous_conversation_error(returncode: int, stdout: str, stderr: str) -> bool:
     """Return True when -c failed because the project has no previous conversation."""
     if returncode == 0:
@@ -363,3 +394,59 @@ class AgyRunner:
                 )
             finally:
                 self._abort_requested.discard(stop_token)
+
+    async def generate_commit_message(
+        self,
+        *,
+        project: ProjectEntry,
+        diff_context: str,
+        timeout_sec: int = 60,
+    ) -> tuple[str | None, str]:
+        """Ask agy to generate a one-line Korean commit message from diff context only."""
+        lock = self.lock_manager.get_lock(project.path)
+        if lock.locked():
+            raise ProjectBusyError(
+                f"프로젝트 '{project.name}'에서 다른 작업이 실행 중이라 커밋 메시지를 생성할 수 없습니다."
+            )
+
+        prompt = (
+            "아래 Git 변경 내역만 보고 핵심 내용을 요약한 한국어 Git 커밋 메시지 정확히 1줄만 출력하세요.\n"
+            "규칙:\n"
+            "- 파일을 읽거나 수정하거나 어떠한 도구도 호출하지 마세요.\n"
+            "- Conventional Commits 형식(예: feat: ..., fix: ..., refactor: ..., docs: ...)을 사용하세요.\n"
+            "- 따옴표, 백틱, 마크다운 코드블록, 부가 설명 없이 커밋 메시지 한 줄만 출력하세요.\n\n"
+            f"{diff_context}"
+        )
+        args = build_agy_args(self.config, prompt, continue_session=False)
+        effective_timeout = float(min(max(10, timeout_sec), self.config.default_timeout_sec))
+        token = f"cmsg-{time.monotonic_ns()}"
+        start_time = time.monotonic()
+
+        async with lock:
+            try:
+                rc, stdout_text, stderr_text, timed_out, aborted, _ = await self._run_once(
+                    project_path=Path(project.path),
+                    args=args,
+                    timeout_sec=effective_timeout,
+                    stop_token=token,
+                    start_time=start_time,
+                    next_notify_at=None,
+                )
+            except FileNotFoundError:
+                return None, f"agy 실행 파일을 찾을 수 없습니다: {self.config.agy_path}"
+            finally:
+                self._abort_requested.discard(token)
+
+        if timed_out:
+            return None, f"커밋 메시지 생성 시간이 초과되었습니다 ({int(effective_timeout)}초)."
+        if aborted:
+            return None, "커밋 메시지 생성이 중단되었습니다."
+        if rc != 0:
+            detail = stderr_text or stdout_text or f"exit={rc}"
+            return None, f"agy 커밋 메시지 생성 실패: {detail}"
+
+        msg = extract_generated_commit_message(stdout_text)
+        if not msg:
+            detail = stderr_text or "빈 응답이 반환되었습니다."
+            return None, f"커밋 메시지를 추출하지 못했습니다: {detail}"
+        return msg, ""

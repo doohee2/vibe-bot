@@ -148,6 +148,70 @@ class GitHelper:
 
         return "\n\n".join(sections) if sections else "표시할 Diff 또는 신규 파일이 없습니다."
 
+    async def get_commit_context(
+        self, project_path: str | Path, max_diff_chars: int = 6000
+    ) -> str:
+        """Build compact git status/diff/untracked context for AI commit message generation."""
+        summary = await self.get_project_summary(project_path)
+        if not summary.is_repo:
+            return summary.error or "Git 저장소가 아닙니다."
+
+        _, staged_stat, _ = await self._run_git(project_path, "diff", "--cached", "--stat")
+        _, unstaged_stat, _ = await self._run_git(project_path, "diff", "--stat")
+        _, staged_diff, _ = await self._run_git(project_path, "diff", "--cached")
+        _, unstaged_diff, _ = await self._run_git(project_path, "diff")
+
+        parts = [
+            f"브랜치: {summary.branch or '(unknown)'}",
+            "git status --short:",
+            summary.status_short.strip() or "(없음)",
+        ]
+        if staged_stat.strip():
+            parts.extend(["", "Staged diff --stat:", staged_stat.strip()])
+        if unstaged_stat.strip():
+            parts.extend(["", "Unstaged diff --stat:", unstaged_stat.strip()])
+
+        combined_diff_parts: list[str] = []
+        if staged_diff.strip():
+            combined_diff_parts.append("[Staged diff]\n" + staged_diff.strip())
+        if unstaged_diff.strip():
+            combined_diff_parts.append("[Unstaged diff]\n" + unstaged_diff.strip())
+
+        if combined_diff_parts:
+            combined_diff = "\n\n".join(combined_diff_parts)
+            if len(combined_diff) > max_diff_chars:
+                combined_diff = combined_diff[:max_diff_chars].rstrip() + "\n...(이하 생략)"
+            parts.extend(["", "변경 Diff:", combined_diff])
+
+        if summary.untracked_files:
+            parts.extend(
+                [
+                    "",
+                    f"신규(untracked) 파일 ({len(summary.untracked_files)}개):",
+                    "\n".join(f"- {f}" for f in summary.untracked_files),
+                ]
+            )
+            root = Path(project_path)
+            preview_count = 0
+            for rel in summary.untracked_files:
+                if preview_count >= 3:
+                    break
+                candidate = root / rel
+                try:
+                    if not candidate.is_file() or candidate.stat().st_size > 4096:
+                        continue
+                    content = candidate.read_bytes().decode("utf-8")
+                    lines = content.replace("\r\n", "\n").splitlines()[:30]
+                    if lines:
+                        parts.extend(
+                            ["", f"[신규 파일 미리보기: {rel}]", "\n".join(lines)]
+                        )
+                        preview_count += 1
+                except (OSError, UnicodeDecodeError):
+                    continue
+
+        return "\n".join(parts)
+
     async def commit_and_push(self, project_path: str | Path, commit_message: str) -> GitActionResult:
         """Stage all changes, commit with safe argv message, and push step-by-step."""
         lock = self.lock_manager.get_lock(project_path)

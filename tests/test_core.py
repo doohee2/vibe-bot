@@ -18,6 +18,7 @@ from agy_runner import (
     AgyRunner,
     build_agy_args,
     build_new_session_prompt,
+    extract_generated_commit_message,
     is_no_previous_conversation_error,
     is_permission_blocked_result,
     strip_ansi,
@@ -29,6 +30,7 @@ from bot import (
     SingleInstanceLock,
     VibeBot,
     format_log_preview,
+    format_project_banner,
     is_authorized_chat,
     make_callback_data,
     should_attach_as_file,
@@ -37,10 +39,13 @@ from bot import (
 from config import (
     AppConfig,
     ProjectBusyError,
+    ProjectEntry,
     ProjectLockManager,
     ProjectStore,
     normalize_alias,
     parse_add_command_args,
+    parse_add_command_with_desc,
+    parse_desc_command_args,
     resolve_existing_dir,
     validate_alias,
     validate_env_file,
@@ -86,15 +91,19 @@ class SecurityAndCallbackTests(unittest.TestCase):
             _, entry = store.toggle_scanned_folder(korean_dir)
             self.assertLessEqual(len(entry.alias), 24)
 
-            markup = VibeBot._build_main_menu_keyboard([entry])
+            markup = VibeBot._build_main_menu_keyboard([entry], selected_entry=entry)
+            self.assertEqual(len(markup.inline_keyboard[0]), 1)
+            self.assertEqual(markup.inline_keyboard[0][0].callback_data, f"proj:{entry.alias}")
             for row in markup.inline_keyboard:
                 for btn in row:
                     self.assertIsNotNone(btn.callback_data)
                     self.assertLessEqual(len(btn.callback_data.encode("utf-8")), 64)
 
-            proj_markup = VibeBot._build_project_keyboard(entry.alias, new_armed=True)
-            done_markup = VibeBot._build_done_keyboard(entry.alias)
+            proj_markup = VibeBot._build_project_keyboard(entry, new_armed=True)
+            done_markup = VibeBot._build_done_keyboard(entry)
             for mk in (proj_markup, done_markup):
+                self.assertEqual(len(mk.inline_keyboard[0]), 1)
+                self.assertEqual(mk.inline_keyboard[0][0].callback_data, f"proj:{entry.alias}")
                 for row in mk.inline_keyboard:
                     for btn in row:
                         self.assertLessEqual(len(btn.callback_data.encode("utf-8")), 64)
@@ -147,6 +156,37 @@ class AddCommandAndAliasTests(unittest.TestCase):
         self.assertRegex(a1, r"^[A-Za-z0-9_-]{1,24}$")
         self.assertRegex(a2, r"^[A-Za-z0-9_-]{1,24}$")
         self.assertNotEqual(a1, a2)
+
+    def test_add_with_description_and_update_description(self) -> None:
+        alias, raw_path, desc = parse_add_command_with_desc(
+            r'/add my-app "C:\dev\My App" | 일정 관리 캘린더 웹앱'
+        )
+        self.assertEqual(alias, "my-app")
+        self.assertEqual(raw_path, r"C:\dev\My App")
+        self.assertEqual(desc, "일정 관리 캘린더 웹앱")
+
+        d_alias, d_text = parse_desc_command_args("/desc@vibe my-app   새 설명 텍스트  ")
+        self.assertEqual(d_alias, "my-app")
+        self.assertEqual(d_text, "새 설명 텍스트")
+        _, d_clear = parse_desc_command_args("/desc my-app -")
+        self.assertEqual(d_clear, "")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj = root / "app"
+            proj.mkdir()
+            store = ProjectStore(root / "projects.json")
+            entry = store.add("app", str(proj), description="초기 설명")
+            self.assertEqual(entry.description, "초기 설명")
+
+            updated = store.update_description("app", "변경된 설명")
+            self.assertEqual(updated.description, "변경된 설명")
+
+            reloaded = ProjectStore(root / "projects.json")
+            self.assertEqual(reloaded.get("app").description, "변경된 설명")  # type: ignore[union-attr]
+
+            cleared = reloaded.update_description("app", "-")
+            self.assertEqual(cleared.description, "")
 
 
 class AgyRunnerLogicTests(unittest.TestCase):
@@ -253,6 +293,39 @@ class AgyRunnerLogicTests(unittest.TestCase):
             self.assertFalse(result.used_continue)
             self.assertEqual(result.output, "done")
 
+    def test_extract_generated_commit_message(self) -> None:
+        raw = "\x1b[32m```\n커밋 메시지: `feat: 캘린더 설정 탭을 맨 앞으로 이동`\n```\x1b[0m\n추가 설명"
+        self.assertEqual(
+            extract_generated_commit_message(raw),
+            "feat: 캘린더 설정 탭을 맨 앞으로 이동",
+        )
+        self.assertEqual(extract_generated_commit_message("```\n\n```"), "")
+
+    def test_generate_commit_message_excludes_continue_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "proj"
+            proj.mkdir()
+            store = ProjectStore(Path(tmp) / "projects.json")
+            entry = store.add("proj", str(proj))
+            cfg = _make_config(Path(tmp))
+            runner = AgyRunner(cfg, ProjectLockManager())
+            captured_args: list[str] = []
+
+            async def fake_run_once(**kwargs: object):
+                captured_args.extend(list(kwargs["args"]))  # type: ignore[arg-type]
+                return 0, "fix: 설정 탭 정렬 순서 수정", "", False, False, None
+
+            with patch.object(runner, "_run_once", side_effect=fake_run_once):
+                msg, err = asyncio.run(
+                    runner.generate_commit_message(
+                        project=entry, diff_context="M settings.tsx"
+                    )
+                )
+
+            self.assertEqual(err, "")
+            self.assertEqual(msg, "fix: 설정 탭 정렬 순서 수정")
+            self.assertNotIn("-c", captured_args)
+
 
 class FormattingAndTokenTests(unittest.TestCase):
     def test_ansi_strip_chunk_split_and_attach_threshold(self) -> None:
@@ -291,8 +364,26 @@ class FormattingAndTokenTests(unittest.TestCase):
         self.assertEqual(sm.get(), (ChatStateManager.IDLE, None))
         sm.set_awaiting_commit("my-app")
         self.assertEqual(sm.get(), (ChatStateManager.AWAITING_COMMIT_MSG, "my-app"))
+        sm.set_awaiting_desc("my-app")
+        self.assertEqual(sm.get(), (ChatStateManager.AWAITING_PROJECT_DESC, "my-app"))
         sm.clear()
         self.assertEqual(sm.get(), (ChatStateManager.IDLE, None))
+
+    def test_format_project_banner(self) -> None:
+        e1 = ProjectEntry(alias="cal", name="simple-schedule", path=r"C:\dev\cal")
+        b1 = format_project_banner(e1)
+        self.assertIn("[ simple-schedule ] (cal)", b1)
+        self.assertNotIn("설명:", b1)
+
+        e2 = ProjectEntry(
+            alias="cal",
+            name="simple-schedule",
+            path=r"C:\dev\cal",
+            description="캘린더 일정 앱",
+        )
+        b2 = format_project_banner(e2)
+        self.assertIn("[ simple-schedule ] (cal)", b2)
+        self.assertIn("설명: 캘린더 일정 앱", b2)
 
     def test_suggest_commit_message(self) -> None:
         self.assertEqual(suggest_commit_message(""), "Update via vibe-bot")
@@ -455,6 +546,12 @@ class GitHelperTempRepoTests(unittest.TestCase):
             diff_stat = asyncio.run(git.get_diff_stat(repo))
             self.assertIn("app.py", diff_stat)
             self.assertIn("new_file.txt", diff_stat)
+
+            commit_ctx = asyncio.run(git.get_commit_context(repo))
+            self.assertIn("브랜치:", commit_ctx)
+            self.assertIn("app.py", commit_ctx)
+            self.assertIn("new_file.txt", commit_ctx)
+            self.assertIn("hello", commit_ctx)
 
             # Shared lock blocks mutating git operation
             async def test_busy_block() -> None:
