@@ -514,6 +514,7 @@ class VibeBot:
         self.tokens = ActionTokenStore(ttl_sec=TOKEN_TTL_SEC)
         self.chat_state = ChatStateManager()
         self._scan_cache: list[Path] = []
+        self._model_cache: list[tuple[str, str]] = []
         self._running_stop_tokens: dict[str, str] = {}
         self.exit_code: int = EXIT_CODE_NORMAL
         self.shutdown_reason: str = "정상 종료 (Ctrl+C 또는 종료 신호)"
@@ -611,10 +612,75 @@ class VibeBot:
             [
                 [
                     InlineKeyboardButton("기본 모델로 복원", callback_data=make_callback_data("cfg:set:model", "-")),
-                    InlineKeyboardButton("모델명 직접 입력", callback_data=make_callback_data("cfg:input", "model")),
+                    InlineKeyboardButton("목록 새로고침", callback_data=make_callback_data("cfg:menu", "model")),
                 ],
-                [InlineKeyboardButton("설정으로 돌아가기", callback_data=make_callback_data("menu", "cfg"))],
+                [
+                    InlineKeyboardButton("모델명 직접 입력", callback_data=make_callback_data("cfg:input", "model")),
+                    InlineKeyboardButton("설정으로 돌아가기", callback_data=make_callback_data("menu", "cfg")),
+                ],
             ]
+        )
+
+    @staticmethod
+    def _build_model_picker_keyboard(
+        models: list[tuple[str, str]],
+        current_model: str = "",
+    ) -> InlineKeyboardMarkup:
+        rows: list[list[InlineKeyboardButton]] = [
+            [
+                InlineKeyboardButton("기본 모델로 복원", callback_data=make_callback_data("cfg:set:model", "-")),
+                InlineKeyboardButton("목록 새로고침", callback_data=make_callback_data("cfg:menu", "model")),
+            ]
+        ]
+        for idx, (model_id, display_name) in enumerate(models):
+            label = f"[현재] {display_name}" if (current_model and model_id == current_model) else display_name
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        label,
+                        callback_data=make_callback_data("cfg:pickmodel", str(idx)),
+                    )
+                ]
+            )
+        rows.append(
+            [
+                InlineKeyboardButton("모델명 직접 입력", callback_data=make_callback_data("cfg:input", "model")),
+                InlineKeyboardButton("설정으로 돌아가기", callback_data=make_callback_data("menu", "cfg")),
+            ]
+        )
+        return InlineKeyboardMarkup(rows)
+
+    async def _send_model_picker(self, context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> None:
+        try:
+            await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+        except Exception:
+            pass
+        models, err = await self.agy.list_models()
+        if err or not models:
+            await self._send_message(
+                context.bot,
+                chat_id,
+                f"{bold_html('[AGY_MODEL 목록 조회 실패]')}\n{escape_html(err or '목록이 비어 있습니다.')}\n직접 입력하거나 다시 시도해 주세요.",
+                reply_markup=self._build_model_keyboard(),
+                is_html=True,
+            )
+            return
+
+        self._model_cache = models
+        current_label = self.config.agy_model or "(기본 모델)"
+        text = (
+            f"{bold_html('[AGY_MODEL 선택]')}\n"
+            f"현재 모델: {escape_html(current_label)}\n"
+            f"조회된 모델: {len(models)}개\n\n"
+            "아래 버튼에서 적용할 모델을 선택하세요.\n"
+            "(재시작 시 .env 원본 값으로 복원됩니다.)"
+        )
+        await self._send_message(
+            context.bot,
+            chat_id,
+            text,
+            reply_markup=self._build_model_picker_keyboard(models, self.config.agy_model),
+            is_html=True,
         )
 
     async def _send_config_menu(self, context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> None:
@@ -1860,13 +1926,40 @@ class VibeBot:
                         is_html=True,
                     )
                 elif submenu == "model":
+                    context.application.create_task(
+                        self._send_model_picker(context, chat_id)
+                    )
+                return
+
+            if action == "pickmodel":
+                try:
+                    idx = int(parts[2])
+                    model_id, display_name = self._model_cache[idx]
+                except (ValueError, IndexError):
                     await self._send_message(
                         context.bot,
                         chat_id,
-                        f"{bold_html('[AGY_MODEL 설정]')}\n현재: {escape_html(self.config.agy_model or '(기본 모델)')}",
-                        reply_markup=self._build_model_keyboard(),
-                        is_html=True,
+                        "모델 목록이 만료되었습니다. [모델 변경]을 다시 눌러 주세요.",
+                        reply_markup=InlineKeyboardMarkup(
+                            [[InlineKeyboardButton("설정으로 돌아가기", callback_data=make_callback_data("menu", "cfg"))]]
+                        ),
                     )
+                    return
+                env_key, old_val, new_val = self.runtime_config.set_value("model", model_id)
+                self._sync_runtime_config()
+                logger.info("[CONFIG SET] key=%s old=%r new=%r", env_key, old_val, new_val)
+                await self._send_message(
+                    context.bot,
+                    chat_id,
+                    (
+                        f"{bold_html('[임시 설정 변경]')} {escape_html(env_key)}\n"
+                        f"{escape_html(format_setting_value('agy_model', old_val))} → "
+                        f"{bold_html(display_name)} ({escape_html(model_id)})\n"
+                        "(재시작 시 .env 원본 값으로 복원됩니다.)"
+                    ),
+                    is_html=True,
+                )
+                await self._send_config_menu(context, chat_id)
                 return
 
             if action == "input" and parts[2] == "model":

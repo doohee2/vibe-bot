@@ -21,6 +21,7 @@ from agy_runner import (
     extract_generated_commit_message,
     is_no_previous_conversation_error,
     is_permission_blocked_result,
+    parse_agy_models_output,
     strip_ansi,
 )
 from bot import (
@@ -883,6 +884,36 @@ class RuntimeConfigTests(unittest.TestCase):
         self.assertEqual(sm.get(), (ChatStateManager.AWAITING_MODEL_NAME, None))
         sm.clear()
         self.assertEqual(sm.get(), (ChatStateManager.IDLE, None))
+
+    def test_parse_agy_models_output_and_picker_keyboard(self) -> None:
+        raw = (
+            "Fetching available models...\n"
+            "\x1b[36mgemini-4-neon-high\tGemini Neon (High)\x1b[0m\n"
+            "gemini-4-neon-high\tDuplicate Should Skip\n"
+            "gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n"
+            "claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)\n"
+            "invalid line without tab\n"
+        )
+        models = parse_agy_models_output(raw)
+        self.assertEqual(
+            models,
+            [
+                ("gemini-4-neon-high", "Gemini Neon (High)"),
+                ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
+                ("claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)"),
+            ],
+        )
+
+        kb = VibeBot._build_model_picker_keyboard(
+            models, current_model="gemini-pro-orchestrator-neon"
+        )
+        self.assertEqual(len(kb.inline_keyboard[1]), 1)
+        self.assertEqual(kb.inline_keyboard[1][0].text, "Gemini Neon (High)")
+        self.assertEqual(kb.inline_keyboard[2][0].text, "[현재] Orchestrator (Neon)")
+        for row in kb.inline_keyboard:
+            for btn in row:
+                self.assertIsNotNone(btn.callback_data)
+                self.assertLessEqual(len(btn.callback_data.encode("utf-8")), 64)
 
 
 if __name__ == "__main__":

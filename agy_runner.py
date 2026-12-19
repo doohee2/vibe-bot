@@ -117,6 +117,26 @@ def extract_generated_commit_message(raw_output: str, max_len: int = 100) -> str
     return candidate
 
 
+def parse_agy_models_output(raw_output: str) -> list[tuple[str, str]]:
+    """Parse 'agy models' stdout ('<id>\\t<display name>' per line) into unique pairs."""
+    cleaned = strip_ansi(raw_output or "")
+    models: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for line in cleaned.splitlines():
+        if "\t" not in line:
+            continue
+        left, right = line.split("\t", 1)
+        model_id = left.strip()
+        if not model_id or any(ch.isspace() for ch in model_id):
+            continue
+        if model_id in seen:
+            continue
+        seen.add(model_id)
+        display_name = right.strip() or model_id
+        models.append((model_id, display_name))
+    return models
+
+
 def is_no_previous_conversation_error(returncode: int, stdout: str, stderr: str) -> bool:
     """Return True when -c failed because the project has no previous conversation."""
     if returncode == 0:
@@ -450,3 +470,38 @@ class AgyRunner:
             detail = stderr_text or "빈 응답이 반환되었습니다."
             return None, f"커밋 메시지를 추출하지 못했습니다: {detail}"
         return msg, ""
+
+    async def list_models(self, timeout_sec: float = 15.0) -> tuple[list[tuple[str, str]], str]:
+        """Run 'agy models' without holding any project lock and return (models, error)."""
+        env = os.environ.copy()
+        env["PYTHONUTF8"] = "1"
+        env["NO_COLOR"] = "1"
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                self.config.agy_path,
+                "models",
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+            )
+        except FileNotFoundError:
+            return [], f"agy 실행 파일을 찾을 수 없습니다: {self.config.agy_path}"
+
+        try:
+            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
+        except asyncio.TimeoutError:
+            await kill_process_tree(proc.pid)
+            await proc.wait()
+            return [], f"모델 목록 조회 시간이 초과되었습니다 ({int(timeout_sec)}초)."
+
+        stdout_text = strip_ansi(stdout_b.decode("utf-8", errors="replace")).strip()
+        stderr_text = strip_ansi(stderr_b.decode("utf-8", errors="replace")).strip()
+        if proc.returncode != 0:
+            detail = stderr_text or stdout_text or f"exit={proc.returncode}"
+            return [], f"agy models 조회 실패: {detail}"
+
+        models = parse_agy_models_output(stdout_text)
+        if not models:
+            return [], "사용 가능한 모델 목록을 불러오지 못했습니다."
+        return models, ""
