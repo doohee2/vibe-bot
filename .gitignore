@@ -16,6 +16,7 @@ __pycache__/
 *$py.class
 .pytest_cache/
 
-# Single-instance lock and PID files
+# Single-instance lock, stop signal, and PID files
 *.lock
+*.stop
 *.pid

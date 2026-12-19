@@ -24,8 +24,10 @@ from agy_runner import (
 from bot import (
     ActionTokenStore,
     ChatStateManager,
+    FileReloadWatcher,
     SingleInstanceLock,
     VibeBot,
+    format_log_preview,
     is_authorized_chat,
     make_callback_data,
     should_attach_as_file,
@@ -40,6 +42,7 @@ from config import (
     parse_add_command_args,
     resolve_existing_dir,
     validate_alias,
+    validate_env_file,
 )
 from git_helper import GitHelper, suggest_commit_message
 
@@ -296,6 +299,114 @@ class FormattingAndTokenTests(unittest.TestCase):
                 lock1.release()
             self.assertTrue(lock2.acquire())
             lock2.release()
+
+
+class LifecycleLoggingAndReloadTests(unittest.TestCase):
+    def test_format_log_preview_redacts_token_and_truncates(self) -> None:
+        secret = "12345:MY_SUPER_SECRET_TOKEN"
+        text = f"line1\nline2 token={secret}\n" + ("x" * 500)
+        preview = format_log_preview(text, max_len=80, secret_token=secret)
+        self.assertNotIn(secret, preview)
+        self.assertIn("[REDACTED]", preview)
+        self.assertIn("총", preview)
+
+    def test_lock_manager_any_busy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p1 = Path(tmp) / "p1"
+            p2 = Path(tmp) / "p2"
+            mgr = ProjectLockManager()
+            self.assertFalse(mgr.any_busy())
+
+            async def check() -> None:
+                async with mgr.get_lock(p1):
+                    self.assertTrue(mgr.any_busy())
+                    self.assertTrue(mgr.is_busy(p1))
+                    self.assertFalse(mgr.is_busy(p2))
+                self.assertFalse(mgr.any_busy())
+
+            asyncio.run(check())
+
+    def test_validate_env_file_parses_new_options_without_mutating_environ(self) -> None:
+        import os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            env_file = base / ".env"
+            env_file.write_text(
+                "\n".join(
+                    [
+                        "TELEGRAM_BOT_TOKEN=999:TEST",
+                        "TELEGRAM_ALLOWED_CHAT_ID=123456",
+                        "RUN_IN_BACKGROUND=true",
+                        "AUTO_RELOAD=false",
+                        "AUTO_RELOAD_INTERVAL_SEC=7",
+                        "NOTIFY_LIFECYCLE=true",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            cfg = validate_env_file(base, env_file)
+            self.assertTrue(cfg.run_in_background)
+            self.assertFalse(cfg.auto_reload)
+            self.assertEqual(cfg.auto_reload_interval_sec, 7)
+            self.assertTrue(cfg.notify_lifecycle)
+            self.assertNotIn("AUTO_RELOAD_INTERVAL_SEC", os.environ)
+            summary = cfg.safe_summary()
+            self.assertIn("RUN_IN_BACKGROUND: true", summary)
+            self.assertIn("AUTO_RELOAD: false", summary)
+            self.assertIn("NOTIFY_LIFECYCLE: true", summary)
+            self.assertNotIn("999:TEST", summary)
+
+    def test_file_reload_watcher_detects_and_validates_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            py_file = base / "bot.py"
+            env_file = base / ".env"
+            py_file.write_text("x = 1\n", encoding="utf-8")
+            env_file.write_text(
+                "TELEGRAM_BOT_TOKEN=999:OK\nTELEGRAM_ALLOWED_CHAT_ID=42\n",
+                encoding="utf-8",
+            )
+
+            watcher = FileReloadWatcher(base, ("bot.py", ".env"))
+            self.assertEqual(watcher.detect_changes(), [])
+
+            # Invalid python syntax -> rejected
+            py_file.write_text("def broken(:\n", encoding="utf-8")
+            changed = watcher.detect_changes()
+            self.assertEqual(changed, [py_file])
+            err = watcher.validate_changes(changed)
+            self.assertIsNotNone(err)
+            self.assertIn("문법", err or "")
+            watcher.refresh_baseline()
+
+            # Fixed python syntax -> accepted
+            py_file.write_text("x = 222\n", encoding="utf-8")
+            changed = watcher.detect_changes()
+            self.assertEqual(changed, [py_file])
+            self.assertIsNone(watcher.validate_changes(changed))
+            watcher.refresh_baseline()
+
+            # Invalid .env -> rejected
+            env_file.write_text(
+                "TELEGRAM_BOT_TOKEN=999:OK\nTELEGRAM_ALLOWED_CHAT_ID=not_a_number\n",
+                encoding="utf-8",
+            )
+            changed = watcher.detect_changes()
+            self.assertEqual(changed, [env_file])
+            err = watcher.validate_changes(changed)
+            self.assertIsNotNone(err)
+            self.assertIn(".env", err or "")
+            watcher.refresh_baseline()
+
+            # Valid .env -> accepted
+            env_file.write_text(
+                "TELEGRAM_BOT_TOKEN=999:OK\nTELEGRAM_ALLOWED_CHAT_ID=42\nAUTO_RELOAD_INTERVAL_SEC=5\n",
+                encoding="utf-8",
+            )
+            changed = watcher.detect_changes()
+            self.assertEqual(changed, [env_file])
+            self.assertIsNone(watcher.validate_changes(changed))
 
 
 class GitHelperTempRepoTests(unittest.TestCase):

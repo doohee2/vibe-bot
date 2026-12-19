@@ -9,9 +9,9 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable
 
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 
 ALIAS_RE = re.compile(r"^[A-Za-z0-9_-]{1,24}$")
 ALLOWED_AGY_MODES = {"auto", "accept-edits", "plan", "default", ""}
@@ -45,6 +45,9 @@ class ProjectLockManager:
         key = normalize_lock_key(path)
         lock = self._locks.get(key)
         return lock.locked() if lock is not None else False
+
+    def any_busy(self) -> bool:
+        return any(lock.locked() for lock in self._locks.values())
 
 
 def _parse_bool(raw: str | None, default: bool = False) -> bool:
@@ -87,6 +90,10 @@ class AppConfig:
     default_timeout_sec: int = 300
     progress_notify_sec: int = 60
     log_dir: Path = Path("logs")
+    run_in_background: bool = False
+    auto_reload: bool = True
+    auto_reload_interval_sec: int = 3
+    notify_lifecycle: bool = True
 
     @property
     def projects_file(self) -> Path:
@@ -99,6 +106,10 @@ class AppConfig:
     @property
     def lock_file(self) -> Path:
         return self.base_dir / "vibe-bot.lock"
+
+    @property
+    def stop_file(self) -> Path:
+        return self.base_dir / "vibe-bot.stop"
 
     def effective_agy_mode_label(self) -> str:
         if not self.agy_mode or self.agy_mode == "default":
@@ -118,24 +129,25 @@ class AppConfig:
             f"- DEFAULT_TIMEOUT_SEC: {self.default_timeout_sec}",
             f"- PROGRESS_NOTIFY_SEC: {self.progress_notify_sec}",
             f"- LOG_DIR: {self.log_dir}",
+            f"- RUN_IN_BACKGROUND: {'true' if self.run_in_background else 'false'}",
+            f"- AUTO_RELOAD: {'true' if self.auto_reload else 'false'}",
+            f"- AUTO_RELOAD_INTERVAL_SEC: {self.auto_reload_interval_sec}",
+            f"- NOTIFY_LIFECYCLE: {'true' if self.notify_lifecycle else 'false'}",
             "",
-            "옵션 변경은 .env 수정 후 봇을 재시작하면 반영됩니다.",
+            "옵션 변경은 .env 수정 시 자동 재시작(또는 수동 재시작)으로 반영됩니다.",
         ]
         return "\n".join(lines)
 
 
-def load_config(base_dir: Path | None = None, env_path: Path | None = None) -> AppConfig:
-    """Load and validate application configuration from .env and environment."""
-    resolved_base = (base_dir or Path(__file__).resolve().parent).resolve()
-    target_env = env_path if env_path is not None else (resolved_base / ".env")
-    if target_env.exists():
-        load_dotenv(dotenv_path=target_env, override=False)
-
-    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+def _build_config_from_mapping(
+    resolved_base: Path,
+    get_val: Callable[[str, str | None], str | None],
+) -> AppConfig:
+    token = (get_val("TELEGRAM_BOT_TOKEN", "") or "").strip()
     if not token:
         raise ValueError("필수 환경 변수 TELEGRAM_BOT_TOKEN 이 설정되지 않았습니다.")
 
-    allowed_raw = os.getenv("TELEGRAM_ALLOWED_CHAT_ID", "").strip()
+    allowed_raw = (get_val("TELEGRAM_ALLOWED_CHAT_ID", "") or "").strip()
     if not allowed_raw:
         raise ValueError("필수 환경 변수 TELEGRAM_ALLOWED_CHAT_ID 가 설정되지 않았습니다.")
     try:
@@ -145,35 +157,45 @@ def load_config(base_dir: Path | None = None, env_path: Path | None = None) -> A
             f"TELEGRAM_ALLOWED_CHAT_ID 는 숫자여야 합니다: {allowed_raw!r}"
         ) from exc
 
-    agy_path = os.getenv("AGY_PATH", "").strip() or "agy"
-    agy_mode = os.getenv("AGY_MODE", "auto").strip().lower()
+    agy_path = (get_val("AGY_PATH", "") or "").strip() or "agy"
+    agy_mode = (get_val("AGY_MODE", "auto") or "").strip().lower()
     if agy_mode not in ALLOWED_AGY_MODES:
         allowed_str = ", ".join(sorted(m for m in ALLOWED_AGY_MODES if m))
         raise ValueError(
             f"AGY_MODE 값이 올바르지 않습니다: {agy_mode!r} (허용: {allowed_str} 또는 빈 값)"
         )
 
-    agy_model = os.getenv("AGY_MODEL", "").strip()
-    agy_effort = os.getenv("AGY_EFFORT", "").strip()
-    agy_sandbox = _parse_bool(os.getenv("AGY_SANDBOX"), default=False)
-    workspace_root = os.getenv("WORKSPACE_ROOT", "").strip()
+    agy_model = (get_val("AGY_MODEL", "") or "").strip()
+    agy_effort = (get_val("AGY_EFFORT", "") or "").strip()
+    agy_sandbox = _parse_bool(get_val("AGY_SANDBOX", None), default=False)
+    workspace_root = (get_val("WORKSPACE_ROOT", "") or "").strip()
     default_timeout_sec = _parse_int(
-        os.getenv("DEFAULT_TIMEOUT_SEC"),
+        get_val("DEFAULT_TIMEOUT_SEC", None),
         300,
         min_value=10,
         name="DEFAULT_TIMEOUT_SEC",
     )
     progress_notify_sec = _parse_int(
-        os.getenv("PROGRESS_NOTIFY_SEC"),
+        get_val("PROGRESS_NOTIFY_SEC", None),
         60,
         min_value=0,
         name="PROGRESS_NOTIFY_SEC",
     )
 
-    log_dir_raw = os.getenv("LOG_DIR", "logs").strip() or "logs"
+    log_dir_raw = (get_val("LOG_DIR", "logs") or "").strip() or "logs"
     log_dir = Path(log_dir_raw)
     if not log_dir.is_absolute():
         log_dir = resolved_base / log_dir
+
+    run_in_background = _parse_bool(get_val("RUN_IN_BACKGROUND", None), default=False)
+    auto_reload = _parse_bool(get_val("AUTO_RELOAD", None), default=True)
+    auto_reload_interval_sec = _parse_int(
+        get_val("AUTO_RELOAD_INTERVAL_SEC", None),
+        3,
+        min_value=1,
+        name="AUTO_RELOAD_INTERVAL_SEC",
+    )
+    notify_lifecycle = _parse_bool(get_val("NOTIFY_LIFECYCLE", None), default=True)
 
     return AppConfig(
         base_dir=resolved_base,
@@ -188,6 +210,33 @@ def load_config(base_dir: Path | None = None, env_path: Path | None = None) -> A
         default_timeout_sec=default_timeout_sec,
         progress_notify_sec=progress_notify_sec,
         log_dir=log_dir,
+        run_in_background=run_in_background,
+        auto_reload=auto_reload,
+        auto_reload_interval_sec=auto_reload_interval_sec,
+        notify_lifecycle=notify_lifecycle,
+    )
+
+
+def load_config(base_dir: Path | None = None, env_path: Path | None = None) -> AppConfig:
+    """Load and validate application configuration from .env and environment."""
+    resolved_base = (base_dir or Path(__file__).resolve().parent).resolve()
+    target_env = env_path if env_path is not None else (resolved_base / ".env")
+    if target_env.exists():
+        load_dotenv(dotenv_path=target_env, override=False)
+    return _build_config_from_mapping(resolved_base, os.getenv)
+
+
+def validate_env_file(base_dir: Path, env_path: Path) -> AppConfig:
+    """Validate an edited .env file without mutating os.environ (.env overrides stale env)."""
+    resolved_base = base_dir.resolve()
+    merged: dict[str, str | None] = dict(os.environ)
+    if env_path.exists():
+        file_values = dotenv_values(dotenv_path=env_path)
+        for key, value in file_values.items():
+            merged[key] = value
+    return _build_config_from_mapping(
+        resolved_base,
+        lambda key, default=None: merged.get(key, default),
     )
 
 

@@ -13,9 +13,12 @@ Windows 10 상시 가동 환경에서 아이폰 텔레그램으로 로컬 프로
 - `agy_runner.py`: `agy` 비동기 실행, 인자 조립(`AGY_MODE` 등), `-c` 실패 폴백, 원샷 `[새 대화]`, 경과 알림, `taskkill /T /F /PID`, UTF-8/ANSI 정리
 - `git_helper.py`: `create_subprocess_exec`(`shell=False`) 기반 Git 래퍼, 공용 Lock 공유, `status`, `diff` + untracked 표시, 단계별 `add`/`commit`/`push`, `git stash push -u` 되돌리기
 - `bot.py`: 텔레그램 봇 메인, 보안 필터, 인라인 버튼 UI(이모지 없음), 커밋 메시지 상태 머신, 5분 만료 일회용 확인 토큰, 출력 분할/첨부, 단일 인스턴스 잠금
-- `start_bot.bat`: `.venv` 실행, 중복 실행 종료, 비정상 종료 시 5초 대기 후 자동 재시작 루프
+- `start_bot.bat`: `.venv` 실행, `RUN_IN_BACKGROUND` 분기, 중복 실행(`exit=2`) 종료, 재시작(`exit=3`) 1초 대기 및 비정상 종료 5초 대기 자동 재시작 루프
+- `start_bot_hidden.vbs`: Windows 창 없는 백그라운드 숨김 실행 런처 (`RUN_IN_BACKGROUND=true` 시 자동 호출)
+- `stop_bot.bat`: `vibe-bot.stop` 신호로 정상 종료 요청 후 10초 초과 시 `taskkill /T /F /PID` 폴백
 - `tests/test_core.py`: 표준 `unittest` 단위 테스트
-- `logs/vibe-bot.log`: 회전 로그 파일(5MB x 3, Git 제외)
+- `logs/vibe-bot.log`: 회전 로그 파일(5MB x 3, 텔레그램 송수신·명령·`agy`·Git 이력 포함, Git 제외)
+- `logs/launcher.log`: `start_bot.bat` 기동·재시작·종료 이력(Git 제외)
 
 ---
 
@@ -65,6 +68,14 @@ python -m venv .venv
 | `DEFAULT_TIMEOUT_SEC` | `300` | `agy` 1회 실행 타임아웃(초) |
 | `PROGRESS_NOTIFY_SEC` | `60` | 경과 알림 주기(초, `0`이면 비활성화) |
 | `WORKSPACE_ROOT` | (경로) | `[폴더 스캔]`이 탐색할 상위 폴더 |
+| `RUN_IN_BACKGROUND` | `false` | `true`면 `start_bot.bat` 실행 시 창 없는 백그라운드 모드로 자동 전환 |
+| `AUTO_RELOAD` | `true` | 핵심 `.py` 파일 또는 `.env` 변경 시 유휴 대기·검증 후 자동 재시작 |
+| `AUTO_RELOAD_INTERVAL_SEC` | `3` | 자동 재시작 파일 변경 감시 주기(초) |
+| `NOTIFY_LIFECYCLE` | `true` | 시작/재시작/종료 및 자동 재시작 보류 시 텔레그램 알림 발송 |
+
+- 백그라운드 숨김 실행 중에는 `.\stop_bot.bat`으로 정상 종료(텔레그램 종료 알림 포함)할 수 있습니다.
+- 코드(`.py`)나 `.env` 저장 시 문법/설정 검증에 실패하면 기존 봇을 유지한 채 `[자동 재시작 보류]` 알림만 보냅니다.
+- 텔레그램 송수신 메시지·명령·버튼 클릭(`[TG IN]` / `[TG OUT]`)과 `agy`·Git 실행 이력이 터미널과 `logs/vibe-bot.log`에 함께 기록됩니다(토큰 자동 마스킹).
 
 ---
 
@@ -79,6 +90,7 @@ python -m venv .venv
    - 동작: **프로그램 시작** -> 프로그램/스크립트: `C:\...\vibe-bot\start_bot.bat`
    - **시작 위치(옵션):** 반드시 `C:\...\vibe-bot` 폴더 절대 경로 입력
    - 주의: 작업 스케줄러에서는 사용자 `PATH`가 누락될 수 있으므로 `.env`에 `AGY_PATH` 절대 경로를 반드시 지정하세요.
+   - 창 없이 백그라운드로 실행하고 싶다면 `.env`에서 `RUN_IN_BACKGROUND=true`로 설정하세요(작업 스케줄러에서 `start_bot.bat`을 그대로 실행해도 숨김 모드로 전환됩니다).
 
 ---
 
@@ -102,6 +114,7 @@ python -m venv .venv
 - `/reload`: 봇 재시작 없이 `projects.json` 다시 읽기
 - `/config`: 토큰을 제외한 현재 적용 설정 조회
 - `/cancel`: 커밋 메시지 직접 입력 대기 상태 취소
+- `/restart`: 실행 중인 작업이 없을 때 봇 안전 재시작(텔레그램 알림 포함)
 - **보안 규칙:**
   - `chat.id == TELEGRAM_ALLOWED_CHAT_ID` **AND** `chat.type == "private"`가 아닌 모든 메시지·콜백은 무응답 무시합니다.
   - `.env`, `projects.json`, `state.json`, `logs/`는 `.gitignore`에 포함되어 있으며 절대 Git에 커밋하지 마세요.

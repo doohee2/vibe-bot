@@ -36,6 +36,7 @@ from config import (
     StateStore,
     load_config,
     parse_add_command_args,
+    validate_env_file,
 )
 from git_helper import GitHelper, suggest_commit_message
 
@@ -46,6 +47,69 @@ MAX_CHUNK_LEN = 3800
 ATTACH_CHAR_THRESHOLD = 10000
 ATTACH_MAX_CHUNKS = 3
 TOKEN_TTL_SEC = 300
+
+EXIT_CODE_NORMAL = 0
+EXIT_CODE_DUPLICATE = 2
+EXIT_CODE_RESTART = 3
+
+WATCHED_FILENAMES = ("bot.py", "config.py", "agy_runner.py", "git_helper.py", ".env")
+RELOAD_DEBOUNCE_SEC = 2.0
+
+
+def format_log_preview(text: str, max_len: int = 400, secret_token: str = "") -> str:
+    """Redact secrets, flatten newlines, and truncate text for readable logs."""
+    cleaned = text or ""
+    if secret_token and secret_token in cleaned:
+        cleaned = cleaned.replace(secret_token, "[REDACTED]")
+    total_len = len(cleaned)
+    flattened = cleaned.replace("\r\n", "\n").replace("\r", "\n").replace("\n", " \\n ").strip()
+    if len(flattened) > max_len:
+        return f"{flattened[:max_len]}... (총 {total_len}자)"
+    return flattened
+
+
+class FileReloadWatcher:
+    """Watches core Python files and .env for modifications and validates before restart."""
+
+    def __init__(self, base_dir: Path, filenames: tuple[str, ...] = WATCHED_FILENAMES) -> None:
+        self.base_dir = base_dir.resolve()
+        self.paths: list[Path] = [self.base_dir / name for name in filenames]
+        self._baseline: dict[Path, tuple[bool, int, int]] = self._snapshot()
+
+    def _snapshot(self) -> dict[Path, tuple[bool, int, int]]:
+        snap: dict[Path, tuple[bool, int, int]] = {}
+        for path in self.paths:
+            try:
+                st = path.stat()
+                snap[path] = (True, st.st_mtime_ns, st.st_size)
+            except OSError:
+                snap[path] = (False, 0, 0)
+        return snap
+
+    def detect_changes(self) -> list[Path]:
+        current = self._snapshot()
+        return [p for p in self.paths if current[p] != self._baseline.get(p)]
+
+    def refresh_baseline(self) -> None:
+        self._baseline = self._snapshot()
+
+    def validate_changes(self, changed_files: list[Path]) -> str | None:
+        """Return an error string if any changed .py or .env file is invalid; None if OK."""
+        for path in changed_files:
+            if not path.exists():
+                return f"필수 파일이 삭제되었거나 접근할 수 없습니다: {path.name}"
+            if path.suffix == ".py":
+                try:
+                    src = path.read_text(encoding="utf-8")
+                    compile(src, str(path), "exec")
+                except (SyntaxError, OSError, UnicodeDecodeError) as exc:
+                    return f"{path.name} 문법/읽기 오류: {exc}"
+            elif path.name == ".env":
+                try:
+                    validate_env_file(self.base_dir, path)
+                except (ValueError, OSError) as exc:
+                    return f".env 설정 오류: {exc}"
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -232,12 +296,74 @@ class VibeBot:
         self.chat_state = ChatStateManager()
         self._scan_cache: list[Path] = []
         self._running_stop_tokens: dict[str, str] = {}
+        self.exit_code: int = EXIT_CODE_NORMAL
+        self.shutdown_reason: str = "정상 종료 (Ctrl+C 또는 종료 신호)"
+        self._monitor_task: asyncio.Task[None] | None = None
+        self._reload_watcher = FileReloadWatcher(config.base_dir)
 
     def _is_allowed_update(self, update: Update) -> bool:
         chat = update.effective_chat
         if chat is None:
             return False
-        return is_authorized_chat(chat.id, chat.type, self.config.allowed_chat_id)
+        allowed = is_authorized_chat(chat.id, chat.type, self.config.allowed_chat_id)
+        if not allowed:
+            logger.warning("[TG IGNORED] chat=%s type=%s", chat.id, chat.type)
+        return allowed
+
+    @staticmethod
+    def _format_buttons_for_log(reply_markup: InlineKeyboardMarkup | None) -> str:
+        if reply_markup is None or not getattr(reply_markup, "inline_keyboard", None):
+            return ""
+        labels = [
+            btn.text
+            for row in reply_markup.inline_keyboard
+            for btn in row
+            if getattr(btn, "text", None)
+        ]
+        return f" | buttons={labels}" if labels else ""
+
+    async def _send_message(
+        self,
+        bot_api: Any,
+        chat_id: int,
+        text: str,
+        *,
+        reply_markup: InlineKeyboardMarkup | None = None,
+    ) -> Any:
+        logger.info(
+            "[TG OUT] MSG chat=%s | %s%s",
+            chat_id,
+            format_log_preview(text, secret_token=self.config.telegram_bot_token),
+            self._format_buttons_for_log(reply_markup),
+        )
+        return await bot_api.send_message(
+            chat_id=chat_id,
+            text=text,
+            parse_mode=None,
+            reply_markup=reply_markup,
+        )
+
+    async def _send_document(
+        self,
+        bot_api: Any,
+        chat_id: int,
+        document: Any,
+        filename: str,
+        *,
+        reply_markup: InlineKeyboardMarkup | None = None,
+    ) -> Any:
+        logger.info(
+            "[TG OUT] DOC chat=%s | filename=%s%s",
+            chat_id,
+            filename,
+            self._format_buttons_for_log(reply_markup),
+        )
+        return await bot_api.send_document(
+            chat_id=chat_id,
+            document=document,
+            filename=filename,
+            reply_markup=reply_markup,
+        )
 
     @staticmethod
     def _build_main_menu_keyboard(projects: list[ProjectEntry]) -> InlineKeyboardMarkup:
@@ -318,7 +444,7 @@ class VibeBot:
                 f"... (전체 {len(content):,}자 — 아래 첨부 파일로 전체 내용을 확인하세요)"
             )
             chunks = split_message_chunks(summary)
-            await context.bot.send_message(chat_id=chat_id, text=chunks[0], parse_mode=None)
+            await self._send_message(context.bot, chat_id, chunks[0])
 
             tmp_path: Path | None = None
             try:
@@ -332,10 +458,11 @@ class VibeBot:
                     tmp.write(content)
                     tmp_path = Path(tmp.name)
                 with open(tmp_path, "rb") as fp:
-                    await context.bot.send_document(
-                        chat_id=chat_id,
-                        document=fp,
-                        filename=f"{filename_prefix}.txt",
+                    await self._send_document(
+                        context.bot,
+                        chat_id,
+                        fp,
+                        f"{filename_prefix}.txt",
                         reply_markup=reply_markup,
                     )
             finally:
@@ -349,10 +476,10 @@ class VibeBot:
         chunks = split_message_chunks(content)
         for idx, chunk in enumerate(chunks):
             markup = reply_markup if idx == len(chunks) - 1 else None
-            await context.bot.send_message(
-                chat_id=chat_id,
-                text=chunk,
-                parse_mode=None,
+            await self._send_message(
+                context.bot,
+                chat_id,
+                chunk,
                 reply_markup=markup,
             )
 
@@ -366,10 +493,10 @@ class VibeBot:
                 "[프로젝트 목록] 등록된 프로젝트가 없습니다.\n"
                 "[폴더 스캔] 버튼이나 /add <별칭> <폴더경로> 로 추가하세요."
             )
-        await context.bot.send_message(
-            chat_id=chat_id,
-            text=header,
-            parse_mode=None,
+        await self._send_message(
+            context.bot,
+            chat_id,
+            header,
             reply_markup=self._build_main_menu_keyboard(projects),
         )
 
@@ -405,10 +532,10 @@ class VibeBot:
         try:
             folders = self.projects.scan_workspace_folders(self.config.workspace_root)
         except ValueError as exc:
-            await context.bot.send_message(
-                chat_id=chat_id,
-                text=str(exc),
-                parse_mode=None,
+            await self._send_message(
+                context.bot,
+                chat_id,
+                str(exc),
                 reply_markup=InlineKeyboardMarkup(
                     [[InlineKeyboardButton("프로젝트 목록", callback_data=make_callback_data("menu", "list"))]]
                 ),
@@ -417,13 +544,13 @@ class VibeBot:
 
         self._scan_cache = folders
         if not folders:
-            await context.bot.send_message(
-                chat_id=chat_id,
-                text=(
+            await self._send_message(
+                context.bot,
+                chat_id,
+                (
                     f"WORKSPACE_ROOT ({self.config.workspace_root}) 하위에서 "
                     ".git 또는 GEMINI.md가 있는 폴더를 찾지 못했습니다."
                 ),
-                parse_mode=None,
                 reply_markup=InlineKeyboardMarkup(
                     [[InlineKeyboardButton("프로젝트 목록", callback_data=make_callback_data("menu", "list"))]]
                 ),
@@ -450,19 +577,17 @@ class VibeBot:
         rows.append(
             [InlineKeyboardButton("프로젝트 목록", callback_data=make_callback_data("menu", "list"))]
         )
-        await context.bot.send_message(
-            chat_id=chat_id,
-            text="\n".join(lines),
-            parse_mode=None,
+        await self._send_message(
+            context.bot,
+            chat_id,
+            "\n".join(lines),
             reply_markup=InlineKeyboardMarkup(rows),
         )
 
     async def _send_all_git_status(self, context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> None:
         projects = self.projects.list_projects()
         if not projects:
-            await context.bot.send_message(
-                chat_id=chat_id, text="등록된 프로젝트가 없습니다.", parse_mode=None
-            )
+            await self._send_message(context.bot, chat_id, "등록된 프로젝트가 없습니다.")
             return
         sections = ["[전체 Git 상태]"]
         for entry in projects:
@@ -490,12 +615,10 @@ class VibeBot:
     ) -> None:
         summary = await self.git.get_project_summary(entry.path)
         if not summary.is_repo:
-            await context.bot.send_message(chat_id=chat_id, text=summary.error, parse_mode=None)
+            await self._send_message(context.bot, chat_id, summary.error)
             return
         if summary.is_clean:
-            await context.bot.send_message(
-                chat_id=chat_id, text="커밋할 변경 사항이 없습니다.", parse_mode=None
-            )
+            await self._send_message(context.bot, chat_id, "커밋할 변경 사항이 없습니다.")
             return
 
         default_msg = suggest_commit_message(self.state.get_last_prompt(entry.alias))
@@ -527,9 +650,7 @@ class VibeBot:
                 ],
             ]
         )
-        await context.bot.send_message(
-            chat_id=chat_id, text=text, parse_mode=None, reply_markup=markup
-        )
+        await self._send_message(context.bot, chat_id, text, reply_markup=markup)
 
     async def _send_push_confirmation(
         self,
@@ -540,12 +661,10 @@ class VibeBot:
     ) -> None:
         summary = await self.git.get_project_summary(entry.path)
         if not summary.is_repo:
-            await context.bot.send_message(chat_id=chat_id, text=summary.error, parse_mode=None)
+            await self._send_message(context.bot, chat_id, summary.error)
             return
         if summary.is_clean:
-            await context.bot.send_message(
-                chat_id=chat_id, text="커밋할 변경 사항이 없습니다.", parse_mode=None
-            )
+            await self._send_message(context.bot, chat_id, "커밋할 변경 사항이 없습니다.")
             return
 
         token = self.tokens.create(
@@ -583,12 +702,10 @@ class VibeBot:
     ) -> None:
         summary = await self.git.get_project_summary(entry.path)
         if not summary.is_repo:
-            await context.bot.send_message(chat_id=chat_id, text=summary.error, parse_mode=None)
+            await self._send_message(context.bot, chat_id, summary.error)
             return
         if summary.is_clean:
-            await context.bot.send_message(
-                chat_id=chat_id, text="되돌릴 변경 사항이 없습니다.", parse_mode=None
-            )
+            await self._send_message(context.bot, chat_id, "되돌릴 변경 사항이 없습니다.")
             return
 
         token = self.tokens.create({"kind": "confirm_revert", "alias": entry.alias})
@@ -630,12 +747,19 @@ class VibeBot:
             await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
 
         async def on_progress(elapsed_sec: int) -> None:
-            await context.bot.send_message(
-                chat_id=chat_id,
-                text=f"[진행 중] {entry.name} ({entry.alias}) — 경과 {elapsed_sec}초",
-                parse_mode=None,
+            await self._send_message(
+                context.bot,
+                chat_id,
+                f"[진행 중] {entry.name} ({entry.alias}) — 경과 {elapsed_sec}초",
             )
 
+        logger.info(
+            "[AGY START] proj=%s continue=%s mode=%s | %s",
+            entry.alias,
+            use_continue,
+            self.config.effective_agy_mode_label(),
+            format_log_preview(prompt, secret_token=self.config.telegram_bot_token),
+        )
         try:
             result: AgyResult = await self.agy.run(
                 project=entry,
@@ -649,19 +773,29 @@ class VibeBot:
             await self._safe_clear_markup(running_msg)
             self._running_stop_tokens.pop(stop_token, None)
             self.tokens.revoke(stop_token)
-            await context.bot.send_message(chat_id=chat_id, text=str(exc), parse_mode=None)
+            await self._send_message(context.bot, chat_id, str(exc))
             return
         except Exception as exc:
             logger.exception("Unexpected error during agy execution")
             await self._safe_clear_markup(running_msg)
             self._running_stop_tokens.pop(stop_token, None)
             self.tokens.revoke(stop_token)
-            await context.bot.send_message(
-                chat_id=chat_id,
-                text=f"[실행 오류] {entry.name} ({entry.alias}): {exc}",
-                parse_mode=None,
+            await self._send_message(
+                context.bot,
+                chat_id,
+                f"[실행 오류] {entry.name} ({entry.alias}): {exc}",
             )
             return
+
+        logger.info(
+            "[AGY DONE] proj=%s rc=%s aborted=%s timeout=%s fallback=%s elapsed=%.1fs",
+            entry.alias,
+            result.returncode,
+            result.aborted,
+            result.timed_out,
+            result.fallback_to_new,
+            result.elapsed_sec,
+        )
 
         await self._safe_clear_markup(running_msg)
         self._running_stop_tokens.pop(stop_token, None)
@@ -712,6 +846,8 @@ class VibeBot:
         if not self._is_allowed_update(update):
             return
         chat_id = update.effective_chat.id  # type: ignore[union-attr]
+        raw_text = update.effective_message.text if update.effective_message else "/start"
+        logger.info("[TG IN] CMD chat=%s | %s", chat_id, format_log_preview(raw_text))
         await self._send_main_menu(context, chat_id)
 
     async def cmd_add(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -719,16 +855,17 @@ class VibeBot:
             return
         chat_id = update.effective_chat.id  # type: ignore[union-attr]
         raw_text = update.effective_message.text if update.effective_message else ""
+        logger.info("[TG IN] CMD chat=%s | %s", chat_id, format_log_preview(raw_text))
         try:
             alias, raw_path = parse_add_command_args(raw_text)
             entry = self.projects.add(alias=alias, raw_path=raw_path)
         except ValueError as exc:
-            await context.bot.send_message(chat_id=chat_id, text=str(exc), parse_mode=None)
+            await self._send_message(context.bot, chat_id, str(exc))
             return
-        await context.bot.send_message(
-            chat_id=chat_id,
-            text=f"프로젝트를 등록했습니다.\n별칭: {entry.alias}\n이름: {entry.name}\n경로: {entry.path}",
-            parse_mode=None,
+        await self._send_message(
+            context.bot,
+            chat_id,
+            f"프로젝트를 등록했습니다.\n별칭: {entry.alias}\n이름: {entry.name}\n경로: {entry.path}",
             reply_markup=self._build_main_menu_keyboard(self.projects.list_projects()),
         )
 
@@ -736,43 +873,42 @@ class VibeBot:
         if not self._is_allowed_update(update):
             return
         chat_id = update.effective_chat.id  # type: ignore[union-attr]
+        raw_text = update.effective_message.text if update.effective_message else "/del"
+        logger.info("[TG IN] CMD chat=%s | %s", chat_id, format_log_preview(raw_text))
         if not context.args:
-            await context.bot.send_message(
-                chat_id=chat_id, text="사용법: /del <별칭>", parse_mode=None
-            )
+            await self._send_message(context.bot, chat_id, "사용법: /del <별칭>")
             return
         alias = context.args[0].strip()
         try:
             removed = self.projects.delete(alias)
         except ValueError as exc:
-            await context.bot.send_message(chat_id=chat_id, text=str(exc), parse_mode=None)
+            await self._send_message(context.bot, chat_id, str(exc))
             return
         if self.state.selected_alias and self.state.selected_alias.lower() == removed.alias.lower():
             self.state.set_selected(None)
-        await context.bot.send_message(
-            chat_id=chat_id,
-            text=(
+        await self._send_message(
+            context.bot,
+            chat_id,
+            (
                 f"목록에서 제거했습니다 (로컬 폴더는 유지됨).\n"
                 f"별칭: {removed.alias}\n경로: {removed.path}"
             ),
-            parse_mode=None,
         )
 
     async def cmd_reload(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_allowed_update(update):
             return
         chat_id = update.effective_chat.id  # type: ignore[union-attr]
+        logger.info("[TG IN] CMD chat=%s | /reload", chat_id)
         try:
             loaded = self.projects.load()
         except Exception as exc:
-            await context.bot.send_message(
-                chat_id=chat_id, text=f"projects.json 읽기 실패: {exc}", parse_mode=None
-            )
+            await self._send_message(context.bot, chat_id, f"projects.json 읽기 실패: {exc}")
             return
-        await context.bot.send_message(
-            chat_id=chat_id,
-            text=f"projects.json을 다시 불러왔습니다. (등록 {len(loaded)}개)",
-            parse_mode=None,
+        await self._send_message(
+            context.bot,
+            chat_id,
+            f"projects.json을 다시 불러왔습니다. (등록 {len(loaded)}개)",
             reply_markup=self._build_main_menu_keyboard(loaded),
         )
 
@@ -780,26 +916,40 @@ class VibeBot:
         if not self._is_allowed_update(update):
             return
         chat_id = update.effective_chat.id  # type: ignore[union-attr]
-        await context.bot.send_message(
-            chat_id=chat_id, text=self.config.safe_summary(), parse_mode=None
-        )
+        logger.info("[TG IN] CMD chat=%s | /config", chat_id)
+        await self._send_message(context.bot, chat_id, self.config.safe_summary())
 
     async def cmd_cancel(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_allowed_update(update):
             return
         chat_id = update.effective_chat.id  # type: ignore[union-attr]
+        logger.info("[TG IN] CMD chat=%s | /cancel", chat_id)
         state, _ = self.chat_state.get()
         if state == ChatStateManager.AWAITING_COMMIT_MSG:
             self.chat_state.clear()
-            await context.bot.send_message(
-                chat_id=chat_id,
-                text="커밋 메시지 입력 대기를 취소했습니다. 일반 명령 모드로 복귀했습니다.",
-                parse_mode=None,
+            await self._send_message(
+                context.bot,
+                chat_id,
+                "커밋 메시지 입력 대기를 취소했습니다. 일반 명령 모드로 복귀했습니다.",
             )
         else:
-            await context.bot.send_message(
-                chat_id=chat_id, text="취소할 입력 대기 상태가 없습니다.", parse_mode=None
+            await self._send_message(context.bot, chat_id, "취소할 입력 대기 상태가 없습니다.")
+
+    async def cmd_restart(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_allowed_update(update):
+            return
+        chat_id = update.effective_chat.id  # type: ignore[union-attr]
+        logger.info("[TG IN] CMD chat=%s | /restart", chat_id)
+        if self.lock_manager.any_busy():
+            await self._send_message(
+                context.bot,
+                chat_id,
+                "현재 실행 중인 작업(agy 또는 Git)이 있습니다. 완료 후 /restart 를 다시 입력하세요.",
             )
+            return
+        self.exit_code = EXIT_CODE_RESTART
+        self.shutdown_reason = "텔레그램 /restart 명령"
+        context.application.stop_running()
 
     async def on_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_allowed_update(update):
@@ -810,6 +960,7 @@ class VibeBot:
         await query.answer()
         chat_id = update.effective_chat.id  # type: ignore[union-attr]
         data = query.data or ""
+        logger.info("[TG IN] BTN chat=%s | data=%s", chat_id, data)
 
         if data == "menu:list":
             await self._send_main_menu(context, chat_id)
@@ -821,17 +972,15 @@ class VibeBot:
             await self._send_all_git_status(context, chat_id)
             return
         if data == "menu:cfg":
-            await context.bot.send_message(
-                chat_id=chat_id, text=self.config.safe_summary(), parse_mode=None
-            )
+            await self._send_message(context.bot, chat_id, self.config.safe_summary())
             return
 
         if data.startswith("proj:"):
             alias = data.split(":", 1)[1]
             entry = self.projects.get(alias)
             if entry is None:
-                await context.bot.send_message(
-                    chat_id=chat_id, text=f"등록되지 않은 프로젝트입니다: {alias}", parse_mode=None
+                await self._send_message(
+                    context.bot, chat_id, f"등록되지 않은 프로젝트입니다: {alias}"
                 )
                 return
             await self._send_project_detail(context, chat_id, entry)
@@ -843,22 +992,22 @@ class VibeBot:
                 idx = int(idx_raw)
                 folder = self._scan_cache[idx]
             except (ValueError, IndexError):
-                await context.bot.send_message(
-                    chat_id=chat_id,
-                    text="스캔 목록이 만료되었습니다. [폴더 스캔]을 다시 실행하세요.",
-                    parse_mode=None,
+                await self._send_message(
+                    context.bot,
+                    chat_id,
+                    "스캔 목록이 만료되었습니다. [폴더 스캔]을 다시 실행하세요.",
                 )
                 return
             try:
                 registered, entry = self.projects.toggle_scanned_folder(folder)
             except ValueError as exc:
-                await context.bot.send_message(chat_id=chat_id, text=str(exc), parse_mode=None)
+                await self._send_message(context.bot, chat_id, str(exc))
                 return
             action = "등록" if registered else "해제"
-            await context.bot.send_message(
-                chat_id=chat_id,
-                text=f"프로젝트 {action} 완료: {entry.name} ({entry.alias})\n경로: {entry.path}",
-                parse_mode=None,
+            await self._send_message(
+                context.bot,
+                chat_id,
+                f"프로젝트 {action} 완료: {entry.name} ({entry.alias})\n경로: {entry.path}",
             )
             await self._send_scan_list(context, chat_id)
             return
@@ -870,8 +1019,8 @@ class VibeBot:
             action, alias = parts[1], parts[2]
             entry = self.projects.get(alias)
             if entry is None:
-                await context.bot.send_message(
-                    chat_id=chat_id, text=f"등록되지 않은 프로젝트입니다: {alias}", parse_mode=None
+                await self._send_message(
+                    context.bot, chat_id, f"등록되지 않은 프로젝트입니다: {alias}"
                 )
                 return
             if action == "status":
@@ -897,29 +1046,29 @@ class VibeBot:
                     if armed
                     else f"[{entry.name}] 새 대화 예약을 해제하고 이어가기 모드(-c)로 유지합니다."
                 )
-                await context.bot.send_message(
-                    chat_id=chat_id,
-                    text=msg,
-                    parse_mode=None,
+                await self._send_message(
+                    context.bot,
+                    chat_id,
+                    msg,
                     reply_markup=self._build_project_keyboard(entry.alias, armed),
                 )
                 return
             if action == "push":
                 if self.lock_manager.is_busy(entry.path):
-                    await context.bot.send_message(
-                        chat_id=chat_id,
-                        text=f"'{entry.name}'에서 작업이 실행 중입니다. 완료 후 시도하세요.",
-                        parse_mode=None,
+                    await self._send_message(
+                        context.bot,
+                        chat_id,
+                        f"'{entry.name}'에서 작업이 실행 중입니다. 완료 후 시도하세요.",
                     )
                     return
                 await self._prompt_commit_options(context, chat_id, entry)
                 return
             if action == "rev":
                 if self.lock_manager.is_busy(entry.path):
-                    await context.bot.send_message(
-                        chat_id=chat_id,
-                        text=f"'{entry.name}'에서 작업이 실행 중입니다. 완료 후 시도하세요.",
-                        parse_mode=None,
+                    await self._send_message(
+                        context.bot,
+                        chat_id,
+                        f"'{entry.name}'에서 작업이 실행 중입니다. 완료 후 시도하세요.",
                     )
                     return
                 await self._send_revert_confirmation(context, chat_id, entry)
@@ -933,20 +1082,16 @@ class VibeBot:
             payload, err = self.tokens.consume(token)
             await self._safe_clear_markup(query.message)
             if err or payload is None:
-                await context.bot.send_message(
-                    chat_id=chat_id, text=err or "유효하지 않은 요청입니다.", parse_mode=None
+                await self._send_message(
+                    context.bot, chat_id, err or "유효하지 않은 요청입니다."
                 )
                 return
             if choice == "can":
-                await context.bot.send_message(
-                    chat_id=chat_id, text="Commit & Push를 취소했습니다.", parse_mode=None
-                )
+                await self._send_message(context.bot, chat_id, "Commit & Push를 취소했습니다.")
                 return
             entry = self.projects.get(str(payload.get("alias", "")))
             if entry is None:
-                await context.bot.send_message(
-                    chat_id=chat_id, text="프로젝트를 찾을 수 없습니다.", parse_mode=None
-                )
+                await self._send_message(context.bot, chat_id, "프로젝트를 찾을 수 없습니다.")
                 return
             if choice == "def":
                 await self._send_push_confirmation(
@@ -955,14 +1100,14 @@ class VibeBot:
                 return
             if choice == "cus":
                 self.chat_state.set_awaiting_commit(entry.alias)
-                await context.bot.send_message(
-                    chat_id=chat_id,
-                    text=(
+                await self._send_message(
+                    context.bot,
+                    chat_id,
+                    (
                         f"[{entry.name}] 커밋 메시지를 텍스트로 입력하세요.\n"
                         "다음 메시지 1회는 agy 실행이 아닌 커밋 메시지로 사용됩니다. "
                         "취소하려면 /cancel 을 입력하세요."
                     ),
-                    parse_mode=None,
                 )
                 return
 
@@ -974,32 +1119,38 @@ class VibeBot:
             payload, err = self.tokens.consume(token)
             await self._safe_clear_markup(query.message)
             if err or payload is None:
-                await context.bot.send_message(
-                    chat_id=chat_id, text=err or "유효하지 않은 요청입니다.", parse_mode=None
+                await self._send_message(
+                    context.bot, chat_id, err or "유효하지 않은 요청입니다."
                 )
                 return
             kind = payload.get("kind")
             if decision != "ok":
                 label = "Commit & Push" if kind == "confirm_push" else "변경 취소"
-                await context.bot.send_message(
-                    chat_id=chat_id, text=f"{label} 작업을 취소했습니다.", parse_mode=None
-                )
+                await self._send_message(context.bot, chat_id, f"{label} 작업을 취소했습니다.")
                 return
             entry = self.projects.get(str(payload.get("alias", "")))
             if entry is None:
-                await context.bot.send_message(
-                    chat_id=chat_id, text="프로젝트를 찾을 수 없습니다.", parse_mode=None
-                )
+                await self._send_message(context.bot, chat_id, "프로젝트를 찾을 수 없습니다.")
                 return
             try:
                 if kind == "confirm_push":
-                    res = await self.git.commit_and_push(
-                        entry.path, str(payload.get("commit_msg", ""))
+                    commit_msg = str(payload.get("commit_msg", ""))
+                    res = await self.git.commit_and_push(entry.path, commit_msg)
+                    logger.info(
+                        "[GIT PUSH] proj=%s success=%s msg=%s",
+                        entry.alias,
+                        res.success,
+                        format_log_preview(commit_msg, max_len=120),
                     )
                 else:
                     res = await self.git.revert_changes(entry.path)
+                    logger.info(
+                        "[GIT REVERT] proj=%s success=%s",
+                        entry.alias,
+                        res.success,
+                    )
             except ProjectBusyError as exc:
-                await context.bot.send_message(chat_id=chat_id, text=str(exc), parse_mode=None)
+                await self._send_message(context.bot, chat_id, str(exc))
                 return
 
             body = res.message + (f"\n\n{res.detail}" if res.detail else "")
@@ -1019,24 +1170,24 @@ class VibeBot:
             payload, err = self.tokens.consume(token)
             await self._safe_clear_markup(query.message)
             if err or payload is None:
-                await context.bot.send_message(
-                    chat_id=chat_id,
-                    text="이미 종료되었거나 유효하지 않은 중단 버튼입니다.",
-                    parse_mode=None,
+                await self._send_message(
+                    context.bot,
+                    chat_id,
+                    "이미 종료되었거나 유효하지 않은 중단 버튼입니다.",
                 )
                 return
             aborted = await self.agy.abort(token)
             if aborted:
-                await context.bot.send_message(
-                    chat_id=chat_id,
-                    text="강제 중단을 요청했습니다. 프로세스 트리를 종료하는 중입니다...",
-                    parse_mode=None,
+                await self._send_message(
+                    context.bot,
+                    chat_id,
+                    "강제 중단을 요청했습니다. 프로세스 트리를 종료하는 중입니다...",
                 )
             else:
-                await context.bot.send_message(
-                    chat_id=chat_id,
-                    text="작업이 이미 종료되었거나 곧 종료됩니다.",
-                    parse_mode=None,
+                await self._send_message(
+                    context.bot,
+                    chat_id,
+                    "작업이 이미 종료되었거나 곧 종료됩니다.",
                 )
 
     async def on_text(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1052,14 +1203,20 @@ class VibeBot:
 
         # Check commit-message input state first (never trigger agy while awaiting commit message)
         state, target_alias = self.chat_state.get()
+        logger.info(
+            "[TG IN] TEXT chat=%s state=%s | %s",
+            chat_id,
+            state,
+            format_log_preview(user_text, secret_token=self.config.telegram_bot_token),
+        )
         if state == ChatStateManager.AWAITING_COMMIT_MSG:
             self.chat_state.clear()
             entry = self.projects.get(target_alias or "")
             if entry is None:
-                await context.bot.send_message(
-                    chat_id=chat_id,
-                    text="대상 프로젝트를 찾을 수 없어 커밋 메시지 입력을 취소했습니다.",
-                    parse_mode=None,
+                await self._send_message(
+                    context.bot,
+                    chat_id,
+                    "대상 프로젝트를 찾을 수 없어 커밋 메시지 입력을 취소했습니다.",
                 )
                 return
             await self._send_push_confirmation(context, chat_id, entry, user_text)
@@ -1067,10 +1224,10 @@ class VibeBot:
 
         selected_alias = self.state.selected_alias
         if not selected_alias:
-            await context.bot.send_message(
-                chat_id=chat_id,
-                text="먼저 프로젝트를 선택하세요.",
-                parse_mode=None,
+            await self._send_message(
+                context.bot,
+                chat_id,
+                "먼저 프로젝트를 선택하세요.",
                 reply_markup=self._build_main_menu_keyboard(self.projects.list_projects()),
             )
             return
@@ -1078,19 +1235,19 @@ class VibeBot:
         entry = self.projects.get(selected_alias)
         if entry is None:
             self.state.set_selected(None)
-            await context.bot.send_message(
-                chat_id=chat_id,
-                text=f"선택된 프로젝트({selected_alias})를 찾을 수 없습니다. 다시 선택하세요.",
-                parse_mode=None,
+            await self._send_message(
+                context.bot,
+                chat_id,
+                f"선택된 프로젝트({selected_alias})를 찾을 수 없습니다. 다시 선택하세요.",
                 reply_markup=self._build_main_menu_keyboard(self.projects.list_projects()),
             )
             return
 
         if self.lock_manager.is_busy(entry.path):
-            await context.bot.send_message(
-                chat_id=chat_id,
-                text=f"프로젝트 '{entry.name}'에서 이미 다른 작업이 실행 중입니다.",
-                parse_mode=None,
+            await self._send_message(
+                context.bot,
+                chat_id,
+                f"프로젝트 '{entry.name}'에서 이미 다른 작업이 실행 중입니다.",
             )
             return
 
@@ -1101,15 +1258,15 @@ class VibeBot:
         self._running_stop_tokens[stop_token] = entry.alias
 
         conv_label = "이어가기(-c)" if use_continue else "새 대화(1회)"
-        running_msg = await context.bot.send_message(
-            chat_id=chat_id,
-            text=(
+        running_msg = await self._send_message(
+            context.bot,
+            chat_id,
+            (
                 f"[실행 중] {entry.name} ({entry.alias})\n"
                 f"대화 모드: {conv_label}\n"
                 f"실행 모드: {self.config.effective_agy_mode_label()}\n"
                 f"타임아웃: {self.config.default_timeout_sec}초"
             ),
-            parse_mode=None,
             reply_markup=InlineKeyboardMarkup(
                 [
                     [
@@ -1133,6 +1290,131 @@ class VibeBot:
                 running_msg=running_msg,
             )
         )
+
+    # ------------------------------------------------------------------
+    # Lifecycle notifications & safe auto-reload monitor
+    # ------------------------------------------------------------------
+
+    async def on_post_init(self, app: Application) -> None:
+        restarted = os.getenv("VIBE_BOT_RESTARTED") == "1"
+        if self.config.notify_lifecycle:
+            title = "[vibe-bot 재시작 완료]" if restarted else "[vibe-bot 시작]"
+            text = (
+                f"{title}\n"
+                f"- AGY_MODE: {self.config.effective_agy_mode_label()}\n"
+                f"- 등록 프로젝트: {len(self.projects.list_projects())}개\n"
+                f"- RUN_IN_BACKGROUND: {'true' if self.config.run_in_background else 'false'}\n"
+                f"- AUTO_RELOAD: {'true' if self.config.auto_reload else 'false'}"
+            )
+            try:
+                await self._send_message(app.bot, self.config.allowed_chat_id, text)
+            except Exception:
+                logger.exception("시작/재시작 텔레그램 알림 전송 실패")
+
+        self._monitor_task = asyncio.create_task(self._lifecycle_monitor_loop(app))
+
+    async def _lifecycle_monitor_loop(self, app: Application) -> None:
+        pending_files: list[Path] = []
+        last_change_at: float | None = None
+        last_scan_at = 0.0
+        warned_busy = False
+
+        while True:
+            await asyncio.sleep(1.0)
+
+            # 1) Graceful stop signal from stop_bot.bat
+            if self.config.stop_file.exists():
+                try:
+                    self.config.stop_file.unlink()
+                except OSError:
+                    pass
+                logger.info("stop_bot.bat 중지 신호 감지 — 정상 종료합니다.")
+                self.exit_code = EXIT_CODE_NORMAL
+                self.shutdown_reason = "stop_bot.bat 중지 요청"
+                app.stop_running()
+                return
+
+            # 2) Safe auto-reload watcher
+            if not self.config.auto_reload:
+                continue
+
+            now = time.monotonic()
+            if now - last_scan_at >= max(1, self.config.auto_reload_interval_sec):
+                last_scan_at = now
+                changed = self._reload_watcher.detect_changes()
+                if changed:
+                    self._reload_watcher.refresh_baseline()
+                    seen = set(pending_files)
+                    for p in changed:
+                        if p not in seen:
+                            pending_files.append(p)
+                            seen.add(p)
+                    last_change_at = now
+                    warned_busy = False
+                    logger.info(
+                        "[AUTO RELOAD] 변경 감지: %s",
+                        ", ".join(p.name for p in pending_files),
+                    )
+
+            if not pending_files or last_change_at is None:
+                continue
+
+            if now - last_change_at < RELOAD_DEBOUNCE_SEC:
+                continue
+
+            if self.lock_manager.any_busy():
+                if not warned_busy:
+                    warned_busy = True
+                    logger.info("[AUTO RELOAD] 실행 중인 작업 완료 대기 중...")
+                continue
+
+            err = self._reload_watcher.validate_changes(pending_files)
+            names = ", ".join(p.name for p in pending_files)
+            pending_files = []
+            last_change_at = None
+            warned_busy = False
+
+            if err is not None:
+                logger.warning("[AUTO RELOAD] 검증 실패로 재시작 보류 (%s): %s", names, err)
+                if self.config.notify_lifecycle:
+                    try:
+                        await self._send_message(
+                            app.bot,
+                            self.config.allowed_chat_id,
+                            f"[자동 재시작 보류]\n감지 파일: {names}\n사유: {err}\n"
+                            "오류를 수정해 저장하면 다시 자동으로 재시작합니다.",
+                        )
+                    except Exception:
+                        logger.exception("자동 재시작 보류 알림 전송 실패")
+                continue
+
+            logger.info("[AUTO RELOAD] 검증 통과 — 재시작합니다: %s", names)
+            self.exit_code = EXIT_CODE_RESTART
+            self.shutdown_reason = f"파일 변경 감지 ({names})"
+            app.stop_running()
+            return
+
+    async def on_post_stop(self, app: Application) -> None:
+        if self._monitor_task is not None and not self._monitor_task.done():
+            self._monitor_task.cancel()
+            try:
+                await self._monitor_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+
+        if self.config.notify_lifecycle:
+            title = (
+                "[vibe-bot 재시작 중]"
+                if self.exit_code == EXIT_CODE_RESTART
+                else "[vibe-bot 종료]"
+            )
+            text = f"{title}\n사유: {self.shutdown_reason}"
+            try:
+                await self._send_message(app.bot, self.config.allowed_chat_id, text)
+            except Exception:
+                logger.exception("종료/재시작 텔레그램 알림 전송 실패")
 
 
 def setup_logging(log_dir: Path) -> None:
@@ -1163,13 +1445,20 @@ def setup_logging(log_dir: Path) -> None:
 
 
 def build_application(bot: VibeBot) -> Application:
-    app = Application.builder().token(bot.config.telegram_bot_token).build()
+    app = (
+        Application.builder()
+        .token(bot.config.telegram_bot_token)
+        .post_init(bot.on_post_init)
+        .post_stop(bot.on_post_stop)
+        .build()
+    )
     app.add_handler(CommandHandler(["start", "menu"], bot.cmd_start))
     app.add_handler(CommandHandler("add", bot.cmd_add))
     app.add_handler(CommandHandler("del", bot.cmd_del))
     app.add_handler(CommandHandler("reload", bot.cmd_reload))
     app.add_handler(CommandHandler("config", bot.cmd_config))
     app.add_handler(CommandHandler("cancel", bot.cmd_cancel))
+    app.add_handler(CommandHandler("restart", bot.cmd_restart))
     app.add_handler(CallbackQueryHandler(bot.on_callback))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, bot.on_text))
     return app
@@ -1187,22 +1476,37 @@ def main() -> int:
     instance_lock = SingleInstanceLock(config.lock_file)
     if not instance_lock.acquire():
         logger.warning("이미 다른 vibe-bot 인스턴스가 실행 중입니다. 종료합니다.")
-        return 2
+        return EXIT_CODE_DUPLICATE
+
+    # Clear any stale stop signal from a previous run
+    if config.stop_file.exists():
+        try:
+            config.stop_file.unlink()
+        except OSError:
+            pass
 
     try:
         bot = VibeBot(config)
         app = build_application(bot)
         logger.info(
-            "vibe-bot 시작: AGY_MODE=%s, TIMEOUT=%ss, PROJECTS=%d",
+            "vibe-bot 시작: AGY_MODE=%s, TIMEOUT=%ss, PROJECTS=%d, BG=%s, AUTO_RELOAD=%s, NOTIFY=%s",
             config.effective_agy_mode_label(),
             config.default_timeout_sec,
             len(bot.projects.list_projects()),
+            config.run_in_background,
+            config.auto_reload,
+            config.notify_lifecycle,
         )
         app.run_polling(bootstrap_retries=-1, drop_pending_updates=True)
-        return 0
+        logger.info(
+            "vibe-bot 종료 완료: exit=%d, reason=%s",
+            bot.exit_code,
+            bot.shutdown_reason,
+        )
+        return bot.exit_code
     except KeyboardInterrupt:
         logger.info("사용자에 의해 종료되었습니다.")
-        return 0
+        return EXIT_CODE_NORMAL
     except Exception:
         logger.exception("vibe-bot 치명적 오류로 종료")
         return 1
