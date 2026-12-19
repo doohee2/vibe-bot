@@ -1,0 +1,334 @@
+"""Unit tests for vibe-bot core logic, security, parsing, formatting, and git helper."""
+
+from __future__ import annotations
+
+import asyncio
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from agy_runner import (
+    AgyRunner,
+    build_agy_args,
+    build_new_session_prompt,
+    is_no_previous_conversation_error,
+    strip_ansi,
+)
+from bot import (
+    ActionTokenStore,
+    ChatStateManager,
+    VibeBot,
+    is_authorized_chat,
+    make_callback_data,
+    should_attach_as_file,
+    split_message_chunks,
+)
+from config import (
+    AppConfig,
+    ProjectBusyError,
+    ProjectLockManager,
+    ProjectStore,
+    normalize_alias,
+    parse_add_command_args,
+    resolve_existing_dir,
+    validate_alias,
+)
+from git_helper import GitHelper, suggest_commit_message
+
+
+def _make_config(base_dir: Path, **overrides: object) -> AppConfig:
+    defaults: dict[str, object] = {
+        "base_dir": base_dir,
+        "telegram_bot_token": "123:SECRET_TOKEN_VALUE",
+        "allowed_chat_id": 424242,
+        "agy_path": r"C:\agy\agy.exe",
+        "agy_mode": "auto",
+        "agy_model": "",
+        "agy_effort": "",
+        "agy_sandbox": False,
+        "workspace_root": "",
+        "default_timeout_sec": 300,
+        "progress_notify_sec": 60,
+        "log_dir": base_dir / "logs",
+    }
+    defaults.update(overrides)
+    return AppConfig(**defaults)  # type: ignore[arg-type]
+
+
+class SecurityAndCallbackTests(unittest.TestCase):
+    def test_authorization_allows_only_matching_private_chat(self) -> None:
+        self.assertTrue(is_authorized_chat(424242, "private", 424242))
+        self.assertFalse(is_authorized_chat(999999, "private", 424242))
+        self.assertFalse(is_authorized_chat(424242, "group", 424242))
+        self.assertFalse(is_authorized_chat(424242, "supergroup", 424242))
+        self.assertFalse(is_authorized_chat(424242, "channel", 424242))
+        self.assertFalse(is_authorized_chat(None, "private", 424242))
+        self.assertFalse(is_authorized_chat(424242, None, 424242))
+
+    def test_callback_data_enforces_64_utf8_bytes_with_korean_and_long_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            korean_dir = root / "한글프로젝트이름아주길게테스트하는폴더_바이브코딩_원격제어"
+            korean_dir.mkdir()
+            store = ProjectStore(root / "projects.json")
+            _, entry = store.toggle_scanned_folder(korean_dir)
+            self.assertLessEqual(len(entry.alias), 24)
+
+            markup = VibeBot._build_main_menu_keyboard([entry])
+            for row in markup.inline_keyboard:
+                for btn in row:
+                    self.assertIsNotNone(btn.callback_data)
+                    self.assertLessEqual(len(btn.callback_data.encode("utf-8")), 64)
+
+            proj_markup = VibeBot._build_project_keyboard(entry.alias, new_armed=True)
+            done_markup = VibeBot._build_done_keyboard(entry.alias)
+            for mk in (proj_markup, done_markup):
+                for row in mk.inline_keyboard:
+                    for btn in row:
+                        self.assertLessEqual(len(btn.callback_data.encode("utf-8")), 64)
+
+            scan_cb = make_callback_data("scan", "999")
+            self.assertLessEqual(len(scan_cb.encode("utf-8")), 64)
+
+            with self.assertRaises(ValueError):
+                make_callback_data("proj", "가" * 30)
+
+    def test_safe_summary_never_leaks_token(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_config(Path(tmp))
+            summary = cfg.safe_summary()
+            self.assertNotIn("SECRET_TOKEN_VALUE", summary)
+            self.assertIn("AGY_MODE: auto", summary)
+
+
+class AddCommandAndAliasTests(unittest.TestCase):
+    def test_parse_add_command_with_spaces_and_quotes(self) -> None:
+        alias, path = parse_add_command_args(r'/add my-app "C:\Users\홍길동\OneDrive\Desktop\내 프로젝트"')
+        self.assertEqual(alias, "my-app")
+        self.assertEqual(path, r"C:\Users\홍길동\OneDrive\Desktop\내 프로젝트")
+
+        alias2, path2 = parse_add_command_args(r"/add@my_vibe_bot app_2 C:\My Folder\Sub Dir")
+        self.assertEqual(alias2, "app_2")
+        self.assertEqual(path2, r"C:\My Folder\Sub Dir")
+
+    def test_parse_add_command_rejects_invalid_alias_and_missing_args(self) -> None:
+        with self.assertRaises(ValueError):
+            parse_add_command_args("/add only-alias")
+        with self.assertRaises(ValueError):
+            validate_alias("한글별칭")
+        with self.assertRaises(ValueError):
+            validate_alias("a" * 25)
+
+    def test_resolve_existing_dir_rejects_missing_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "does-not-exist"
+            with self.assertRaises(ValueError):
+                resolve_existing_dir(str(missing))
+
+            existing = Path(tmp) / "real dir"
+            existing.mkdir()
+            self.assertEqual(resolve_existing_dir(str(existing)), existing.resolve())
+
+    def test_normalize_alias_handles_korean_and_collisions(self) -> None:
+        a1 = normalize_alias("한글 폴더")
+        a2 = normalize_alias("한글 폴더", [a1])
+        self.assertRegex(a1, r"^[A-Za-z0-9_-]{1,24}$")
+        self.assertRegex(a2, r"^[A-Za-z0-9_-]{1,24}$")
+        self.assertNotEqual(a1, a2)
+
+
+class AgyRunnerLogicTests(unittest.TestCase):
+    def test_build_agy_args_modes_and_optional_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cfg_auto = _make_config(base, agy_mode="auto")
+            self.assertEqual(
+                build_agy_args(cfg_auto, "hello", continue_session=True),
+                [r"C:\agy\agy.exe", "--mode=auto", "-c", "-p", "hello"],
+            )
+
+            cfg_default = _make_config(
+                base,
+                agy_mode="default",
+                agy_model="gemini-pro",
+                agy_effort="high",
+                agy_sandbox=True,
+            )
+            self.assertEqual(
+                build_agy_args(cfg_default, "hello", continue_session=False),
+                [
+                    r"C:\agy\agy.exe",
+                    "--model",
+                    "gemini-pro",
+                    "--effort",
+                    "high",
+                    "--sandbox",
+                    "-p",
+                    "hello",
+                ],
+            )
+
+    def test_build_new_session_prompt_checks_existing_docs_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp)
+            self.assertEqual(build_new_session_prompt(proj, "요청"), "요청")
+
+            (proj / "GEMINI.md").write_text("# rules", encoding="utf-8")
+            p1 = build_new_session_prompt(proj, "요청")
+            self.assertIn("GEMINI.md", p1)
+            self.assertNotIn("HANDOFF.md", p1)
+
+            (proj / "HANDOFF.md").write_text("# handoff", encoding="utf-8")
+            p2 = build_new_session_prompt(proj, "요청")
+            self.assertIn("HANDOFF.md", p2)
+            self.assertIn("GEMINI.md", p2)
+
+    def test_no_previous_conversation_detection(self) -> None:
+        self.assertTrue(
+            is_no_previous_conversation_error(1, "", "Error: no previous conversation found")
+        )
+        self.assertTrue(is_no_previous_conversation_error(1, "", "이전 대화가 없습니다."))
+        self.assertFalse(is_no_previous_conversation_error(0, "no previous conversation", ""))
+        self.assertFalse(is_no_previous_conversation_error(1, "", "syntax error"))
+
+    def test_runner_falls_back_once_when_continue_has_no_history(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "proj"
+            proj.mkdir()
+            (proj / "GEMINI.md").write_text("# g", encoding="utf-8")
+            store = ProjectStore(Path(tmp) / "projects.json")
+            entry = store.add("proj", str(proj))
+            cfg = _make_config(Path(tmp), progress_notify_sec=0)
+            runner = AgyRunner(cfg, ProjectLockManager())
+
+            calls: list[list[str]] = []
+
+            async def fake_run_once(**kwargs: object):
+                args = kwargs["args"]
+                calls.append(list(args))  # type: ignore[arg-type]
+                if len(calls) == 1:
+                    return 1, "", "no previous conversation", False, False, None
+                return 0, "done", "", False, False, None
+
+            with patch.object(runner, "_run_once", side_effect=fake_run_once):
+                result = asyncio.run(
+                    runner.run(
+                        project=entry,
+                        user_prompt="테스트",
+                        use_continue=True,
+                        stop_token="tok1",
+                    )
+                )
+
+            self.assertEqual(len(calls), 2)
+            self.assertIn("-c", calls[0])
+            self.assertNotIn("-c", calls[1])
+            self.assertIn("GEMINI.md", calls[1][-1])
+            self.assertTrue(result.fallback_to_new)
+            self.assertFalse(result.used_continue)
+            self.assertEqual(result.output, "done")
+
+
+class FormattingAndTokenTests(unittest.TestCase):
+    def test_ansi_strip_chunk_split_and_attach_threshold(self) -> None:
+        colored = "\x1b[32mHello\x1b[0m\r\nWorld\x1b]0;title\x07"
+        self.assertEqual(strip_ansi(colored), "Hello\nWorld")
+
+        lines = "\n".join(f"line {i:04d} " + ("x" * 90) for i in range(60))
+        chunks = split_message_chunks(lines, max_len=3800)
+        self.assertGreater(len(chunks), 1)
+        for chunk in chunks:
+            self.assertLessEqual(len(chunk), 3800)
+
+        self.assertFalse(should_attach_as_file("short text"))
+        self.assertTrue(should_attach_as_file("a" * 10001))
+
+    def test_action_token_expiration_and_single_use(self) -> None:
+        store = ActionTokenStore(ttl_sec=300)
+        tok = store.create({"kind": "confirm_push", "alias": "app"}, now=100.0)
+        payload, err = store.consume(tok, now=150.0)
+        self.assertIsNone(err)
+        self.assertEqual(payload, {"kind": "confirm_push", "alias": "app"})
+
+        # Second use blocked
+        payload2, err2 = store.consume(tok, now=151.0)
+        self.assertIsNone(payload2)
+        self.assertIsNotNone(err2)
+
+        # Expiration blocked
+        tok_exp = store.create({"kind": "confirm_revert"}, now=200.0)
+        payload3, err3 = store.consume(tok_exp, now=501.0)
+        self.assertIsNone(payload3)
+        self.assertIn("만료", err3 or "")
+
+    def test_chat_state_transitions_and_cancel(self) -> None:
+        sm = ChatStateManager()
+        self.assertEqual(sm.get(), (ChatStateManager.IDLE, None))
+        sm.set_awaiting_commit("my-app")
+        self.assertEqual(sm.get(), (ChatStateManager.AWAITING_COMMIT_MSG, "my-app"))
+        sm.clear()
+        self.assertEqual(sm.get(), (ChatStateManager.IDLE, None))
+
+    def test_suggest_commit_message(self) -> None:
+        self.assertEqual(suggest_commit_message(""), "Update via vibe-bot")
+        self.assertEqual(suggest_commit_message("  첫 줄\n두 번째 줄  "), "첫 줄 두 번째 줄")
+        long_msg = suggest_commit_message("a" * 100, max_len=60)
+        self.assertLessEqual(len(long_msg), 60)
+        self.assertTrue(long_msg.endswith("..."))
+
+
+class GitHelperTempRepoTests(unittest.TestCase):
+    def _git(self, cwd: Path, *args: str) -> None:
+        subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True)
+
+    def test_status_diff_untracked_stash_revert_and_shared_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            self._git(repo, "init")
+            self._git(repo, "config", "user.email", "test@example.com")
+            self._git(repo, "config", "user.name", "Test User")
+            (repo / "app.py").write_text("print('v1')\n", encoding="utf-8")
+            self._git(repo, "add", "app.py")
+            self._git(repo, "commit", "-m", "initial")
+
+            # Modify tracked file and add untracked file
+            (repo / "app.py").write_text("print('v2')\n", encoding="utf-8")
+            (repo / "new_file.txt").write_text("hello\n", encoding="utf-8")
+
+            lock_mgr = ProjectLockManager()
+            git = GitHelper(lock_mgr)
+
+            summary = asyncio.run(git.get_project_summary(repo))
+            self.assertTrue(summary.is_repo)
+            self.assertIn("new_file.txt", summary.untracked_files)
+
+            diff_stat = asyncio.run(git.get_diff_stat(repo))
+            self.assertIn("app.py", diff_stat)
+            self.assertIn("new_file.txt", diff_stat)
+
+            # Shared lock blocks mutating git operation
+            async def test_busy_block() -> None:
+                async with lock_mgr.get_lock(repo):
+                    with self.assertRaises(ProjectBusyError):
+                        await git.revert_changes(repo)
+
+            asyncio.run(test_busy_block())
+
+            # Revert uses git stash push -u (clears tracked + untracked safely)
+            rev = asyncio.run(git.revert_changes(repo))
+            self.assertTrue(rev.success)
+            self.assertIn("vibe-bot-revert-", rev.message)
+            self.assertFalse((repo / "new_file.txt").exists())
+            self.assertEqual((repo / "app.py").read_text(encoding="utf-8"), "print('v1')\n")
+
+
+if __name__ == "__main__":
+    unittest.main()

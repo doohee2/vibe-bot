@@ -1,0 +1,436 @@
+"""Configuration, project registry, persistent state, and shared project locks."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterable
+
+from dotenv import load_dotenv
+
+ALIAS_RE = re.compile(r"^[A-Za-z0-9_-]{1,24}$")
+ALLOWED_AGY_MODES = {"auto", "accept-edits", "plan", "default", ""}
+MAX_ALIAS_LEN = 24
+
+
+class ProjectBusyError(RuntimeError):
+    """Raised when a project already has an active agy run or mutating git operation."""
+
+
+def normalize_lock_key(path: str | Path) -> str:
+    """Return a canonical case-insensitive lock key for a project path."""
+    return str(Path(path).resolve()).lower()
+
+
+class ProjectLockManager:
+    """Shared asyncio.Lock registry used by both agy_runner and git_helper."""
+
+    def __init__(self) -> None:
+        self._locks: dict[str, asyncio.Lock] = {}
+
+    def get_lock(self, path: str | Path) -> asyncio.Lock:
+        key = normalize_lock_key(path)
+        lock = self._locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[key] = lock
+        return lock
+
+    def is_busy(self, path: str | Path) -> bool:
+        key = normalize_lock_key(path)
+        lock = self._locks.get(key)
+        return lock.locked() if lock is not None else False
+
+
+def _parse_bool(raw: str | None, default: bool = False) -> bool:
+    if raw is None or raw.strip() == "":
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on", "y"}
+
+
+def _parse_int(raw: str | None, default: int, *, min_value: int | None = None, name: str = "") -> int:
+    if raw is None or raw.strip() == "":
+        value = default
+    else:
+        try:
+            value = int(raw.strip())
+        except ValueError as exc:
+            raise ValueError(f"환경 변수 {name or '값'}은(는) 정수여야 합니다: {raw!r}") from exc
+    if min_value is not None and value < min_value:
+        raise ValueError(f"환경 변수 {name or '값'}은(는) {min_value} 이상이어야 합니다: {value}")
+    return value
+
+
+def _atomic_write_json(path: Path, data: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp_path, path)
+
+
+@dataclass(frozen=True)
+class AppConfig:
+    base_dir: Path
+    telegram_bot_token: str
+    allowed_chat_id: int
+    agy_path: str = "agy"
+    agy_mode: str = "auto"
+    agy_model: str = ""
+    agy_effort: str = ""
+    agy_sandbox: bool = False
+    workspace_root: str = ""
+    default_timeout_sec: int = 300
+    progress_notify_sec: int = 60
+    log_dir: Path = Path("logs")
+
+    @property
+    def projects_file(self) -> Path:
+        return self.base_dir / "projects.json"
+
+    @property
+    def state_file(self) -> Path:
+        return self.base_dir / "state.json"
+
+    @property
+    def lock_file(self) -> Path:
+        return self.base_dir / "vibe-bot.lock"
+
+    def effective_agy_mode_label(self) -> str:
+        if not self.agy_mode or self.agy_mode == "default":
+            return "default (--mode 생략)"
+        return self.agy_mode
+
+    def safe_summary(self) -> str:
+        """Format active settings for /config without ever revealing the bot token."""
+        lines = [
+            "[현재 적용 설정]",
+            f"- AGY_PATH: {self.agy_path}",
+            f"- AGY_MODE: {self.effective_agy_mode_label()}",
+            f"- AGY_MODEL: {self.agy_model or '(기본 모델)'}",
+            f"- AGY_EFFORT: {self.agy_effort or '(기본값)'}",
+            f"- AGY_SANDBOX: {'true' if self.agy_sandbox else 'false'}",
+            f"- WORKSPACE_ROOT: {self.workspace_root or '(미설정)'}",
+            f"- DEFAULT_TIMEOUT_SEC: {self.default_timeout_sec}",
+            f"- PROGRESS_NOTIFY_SEC: {self.progress_notify_sec}",
+            f"- LOG_DIR: {self.log_dir}",
+            "",
+            "옵션 변경은 .env 수정 후 봇을 재시작하면 반영됩니다.",
+        ]
+        return "\n".join(lines)
+
+
+def load_config(base_dir: Path | None = None, env_path: Path | None = None) -> AppConfig:
+    """Load and validate application configuration from .env and environment."""
+    resolved_base = (base_dir or Path(__file__).resolve().parent).resolve()
+    target_env = env_path if env_path is not None else (resolved_base / ".env")
+    if target_env.exists():
+        load_dotenv(dotenv_path=target_env, override=False)
+
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    if not token:
+        raise ValueError("필수 환경 변수 TELEGRAM_BOT_TOKEN 이 설정되지 않았습니다.")
+
+    allowed_raw = os.getenv("TELEGRAM_ALLOWED_CHAT_ID", "").strip()
+    if not allowed_raw:
+        raise ValueError("필수 환경 변수 TELEGRAM_ALLOWED_CHAT_ID 가 설정되지 않았습니다.")
+    try:
+        allowed_chat_id = int(allowed_raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"TELEGRAM_ALLOWED_CHAT_ID 는 숫자여야 합니다: {allowed_raw!r}"
+        ) from exc
+
+    agy_path = os.getenv("AGY_PATH", "").strip() or "agy"
+    agy_mode = os.getenv("AGY_MODE", "auto").strip().lower()
+    if agy_mode not in ALLOWED_AGY_MODES:
+        allowed_str = ", ".join(sorted(m for m in ALLOWED_AGY_MODES if m))
+        raise ValueError(
+            f"AGY_MODE 값이 올바르지 않습니다: {agy_mode!r} (허용: {allowed_str} 또는 빈 값)"
+        )
+
+    agy_model = os.getenv("AGY_MODEL", "").strip()
+    agy_effort = os.getenv("AGY_EFFORT", "").strip()
+    agy_sandbox = _parse_bool(os.getenv("AGY_SANDBOX"), default=False)
+    workspace_root = os.getenv("WORKSPACE_ROOT", "").strip()
+    default_timeout_sec = _parse_int(
+        os.getenv("DEFAULT_TIMEOUT_SEC"),
+        300,
+        min_value=10,
+        name="DEFAULT_TIMEOUT_SEC",
+    )
+    progress_notify_sec = _parse_int(
+        os.getenv("PROGRESS_NOTIFY_SEC"),
+        60,
+        min_value=0,
+        name="PROGRESS_NOTIFY_SEC",
+    )
+
+    log_dir_raw = os.getenv("LOG_DIR", "logs").strip() or "logs"
+    log_dir = Path(log_dir_raw)
+    if not log_dir.is_absolute():
+        log_dir = resolved_base / log_dir
+
+    return AppConfig(
+        base_dir=resolved_base,
+        telegram_bot_token=token,
+        allowed_chat_id=allowed_chat_id,
+        agy_path=agy_path,
+        agy_mode=agy_mode,
+        agy_model=agy_model,
+        agy_effort=agy_effort,
+        agy_sandbox=agy_sandbox,
+        workspace_root=workspace_root,
+        default_timeout_sec=default_timeout_sec,
+        progress_notify_sec=progress_notify_sec,
+        log_dir=log_dir,
+    )
+
+
+@dataclass(frozen=True)
+class ProjectEntry:
+    alias: str
+    name: str
+    path: str
+
+    def to_dict(self) -> dict[str, str]:
+        return {"alias": self.alias, "name": self.name, "path": self.path}
+
+
+def validate_alias(alias: str) -> str:
+    """Validate project alias: ASCII letters, digits, hyphen, underscore; 1..24 chars."""
+    cleaned = alias.strip()
+    if not ALIAS_RE.match(cleaned):
+        raise ValueError(
+            "별칭은 영문, 숫자, 하이픈(-), 밑줄(_)만 사용할 수 있으며 1~24자여야 합니다."
+        )
+    return cleaned
+
+
+def normalize_alias(raw_name: str, existing_aliases: Iterable[str] = ()) -> str:
+    """Convert any folder name (including Korean/spaces) into a unique valid alias."""
+    existing = {a.lower() for a in existing_aliases}
+    ascii_part = re.sub(r"[^A-Za-z0-9_-]+", "-", raw_name).strip("-_").lower()
+    if not ascii_part:
+        digest = hashlib.sha1(raw_name.encode("utf-8")).hexdigest()[:8]
+        ascii_part = f"proj-{digest}"
+    base = ascii_part[:MAX_ALIAS_LEN].rstrip("-_") or "proj"
+
+    candidate = base
+    counter = 2
+    while candidate.lower() in existing:
+        suffix = f"-{counter}"
+        candidate = f"{base[: MAX_ALIAS_LEN - len(suffix)].rstrip('-_')}{suffix}"
+        counter += 1
+    return candidate
+
+
+def strip_wrapping_quotes(raw: str) -> str:
+    cleaned = raw.strip()
+    while len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in {'"', "'"}:
+        cleaned = cleaned[1:-1].strip()
+    return cleaned
+
+
+def parse_add_command_args(raw_text: str) -> tuple[str, str]:
+    """Parse '/add <alias> <folder path with optional spaces and quotes>'."""
+    text = raw_text.strip()
+    if text.startswith("/add"):
+        # Remove leading command token (/add or /add@botname)
+        parts = text.split(None, 1)
+        if len(parts) < 2:
+            raise ValueError("사용법: /add <별칭> <폴더경로>")
+        text = parts[1].strip()
+
+    tokens = text.split(None, 1)
+    if len(tokens) < 2:
+        raise ValueError("사용법: /add <별칭> <폴더경로>")
+
+    alias = validate_alias(tokens[0])
+    raw_path = strip_wrapping_quotes(tokens[1])
+    if not raw_path:
+        raise ValueError("폴더 경로가 비어 있습니다.")
+    return alias, raw_path
+
+
+def resolve_existing_dir(raw_path: str) -> Path:
+    """Expand ~, resolve absolute path, and ensure the directory exists."""
+    cleaned = strip_wrapping_quotes(raw_path)
+    if not cleaned:
+        raise ValueError("폴더 경로가 비어 있습니다.")
+    resolved = Path(cleaned).expanduser().resolve()
+    if not resolved.exists():
+        raise ValueError(f"경로가 존재하지 않습니다: {resolved}")
+    if not resolved.is_dir():
+        raise ValueError(f"디렉터리가 아닙니다: {resolved}")
+    return resolved
+
+
+class ProjectStore:
+    """Manages projects.json persistence and workspace folder scanning."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._projects: list[ProjectEntry] = []
+        self.load()
+
+    def load(self) -> list[ProjectEntry]:
+        if not self.path.exists():
+            self._projects = []
+            return []
+        raw = json.loads(self.path.read_text(encoding="utf-8"))
+        if not isinstance(raw, list):
+            raise ValueError("projects.json 형식은 JSON 배열이어야 합니다.")
+        loaded: list[ProjectEntry] = []
+        seen_aliases: set[str] = set()
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            alias = validate_alias(str(item.get("alias", "")))
+            if alias.lower() in seen_aliases:
+                continue
+            seen_aliases.add(alias.lower())
+            proj_path = str(Path(str(item.get("path", ""))).expanduser().resolve())
+            name = str(item.get("name") or Path(proj_path).name or alias)
+            loaded.append(ProjectEntry(alias=alias, name=name, path=proj_path))
+        self._projects = loaded
+        return list(self._projects)
+
+    def save(self) -> None:
+        _atomic_write_json(self.path, [p.to_dict() for p in self._projects])
+
+    def list_projects(self) -> list[ProjectEntry]:
+        return list(self._projects)
+
+    def get(self, alias: str) -> ProjectEntry | None:
+        target = alias.lower()
+        for entry in self._projects:
+            if entry.alias.lower() == target:
+                return entry
+        return None
+
+    def find_by_path(self, folder_path: str | Path) -> ProjectEntry | None:
+        key = normalize_lock_key(folder_path)
+        for entry in self._projects:
+            if normalize_lock_key(entry.path) == key:
+                return entry
+        return None
+
+    def add(self, alias: str, raw_path: str, name: str | None = None) -> ProjectEntry:
+        clean_alias = validate_alias(alias)
+        resolved = resolve_existing_dir(raw_path)
+        if self.get(clean_alias) is not None:
+            raise ValueError(f"이미 등록된 별칭입니다: {clean_alias}")
+        existing = self.find_by_path(resolved)
+        if existing is not None:
+            raise ValueError(f"이미 등록된 경로입니다 (별칭: {existing.alias}).")
+        entry = ProjectEntry(
+            alias=clean_alias,
+            name=(name.strip() if name and name.strip() else resolved.name or clean_alias),
+            path=str(resolved),
+        )
+        self._projects.append(entry)
+        self.save()
+        return entry
+
+    def delete(self, alias: str) -> ProjectEntry:
+        """Remove entry from projects.json only. Never deletes local folders."""
+        target = alias.strip().lower()
+        for idx, entry in enumerate(self._projects):
+            if entry.alias.lower() == target:
+                removed = self._projects.pop(idx)
+                self.save()
+                return removed
+        raise ValueError(f"등록되지 않은 별칭입니다: {alias}")
+
+    def toggle_scanned_folder(self, folder_path: str | Path) -> tuple[bool, ProjectEntry]:
+        """Register folder if unregistered, or unregister if already registered.
+
+        Returns (is_now_registered, entry). Never deletes local folders.
+        """
+        resolved = resolve_existing_dir(str(folder_path))
+        existing = self.find_by_path(resolved)
+        if existing is not None:
+            removed = self.delete(existing.alias)
+            return False, removed
+        alias = normalize_alias(resolved.name, [p.alias for p in self._projects])
+        entry = self.add(alias=alias, raw_path=str(resolved), name=resolved.name or alias)
+        return True, entry
+
+    @staticmethod
+    def scan_workspace_folders(workspace_root: str) -> list[Path]:
+        """Scan 1-level subdirectories of WORKSPACE_ROOT containing .git or GEMINI.md."""
+        if not workspace_root or not workspace_root.strip():
+            raise ValueError("WORKSPACE_ROOT가 설정되지 않았습니다. .env 파일에서 지정하세요.")
+        root = resolve_existing_dir(workspace_root)
+        matches: list[Path] = []
+        for child in sorted(root.iterdir(), key=lambda p: p.name.lower()):
+            if not child.is_dir():
+                continue
+            if (child / ".git").exists() or (child / "GEMINI.md").exists():
+                matches.append(child.resolve())
+        return matches
+
+
+class StateStore:
+    """Persists selected project alias, one-shot new-session flags, and last prompts."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.selected_alias: str | None = None
+        self.new_session_flags: dict[str, bool] = {}
+        self.last_prompts: dict[str, str] = {}
+        self.load()
+
+    def load(self) -> None:
+        if not self.path.exists():
+            return
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            return
+        if not isinstance(raw, dict):
+            return
+        selected = raw.get("selected_alias")
+        self.selected_alias = str(selected) if selected else None
+        flags = raw.get("new_session_flags")
+        if isinstance(flags, dict):
+            self.new_session_flags = {str(k): bool(v) for k, v in flags.items()}
+        prompts = raw.get("last_prompts")
+        if isinstance(prompts, dict):
+            self.last_prompts = {str(k): str(v) for k, v in prompts.items()}
+
+    def save(self) -> None:
+        _atomic_write_json(
+            self.path,
+            {
+                "selected_alias": self.selected_alias,
+                "new_session_flags": self.new_session_flags,
+                "last_prompts": self.last_prompts,
+            },
+        )
+
+    def set_selected(self, alias: str | None) -> None:
+        self.selected_alias = alias
+        self.save()
+
+    def is_new_session_armed(self, alias: str) -> bool:
+        return bool(self.new_session_flags.get(alias, False))
+
+    def set_new_session_armed(self, alias: str, armed: bool) -> None:
+        if armed:
+            self.new_session_flags[alias] = True
+        else:
+            self.new_session_flags.pop(alias, None)
+        self.save()
+
+    def set_last_prompt(self, alias: str, prompt: str) -> None:
+        self.last_prompts[alias] = prompt[:500]
+        self.save()
+
+    def get_last_prompt(self, alias: str) -> str:
+        return self.last_prompts.get(alias, "")

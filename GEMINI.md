@@ -1,0 +1,109 @@
+# vibe-bot (Windows 10 Antigravity CLI 원격 제어 텔레그램 봇)
+
+Windows 10 상시 가동 환경에서 아이폰 텔레그램으로 로컬 프로젝트 폴더의 Antigravity CLI(`agy`)를 원격 실행하고, Git 상태 조회·Diff·Commit & Push·안전 되돌리기(`git stash push -u`)까지 제어하는 비동기 Python 봇입니다.
+
+---
+
+## 1. 프로젝트 구조
+
+- `.env.example` / `.env`: 환경 변수 템플릿 및 실제 설정(Git 제외)
+- `projects.example.json` / `projects.json`: 등록 프로젝트 목록(Git 제외)
+- `state.json`: 마지막 선택 프로젝트 및 원샷 `[새 대화]` 상태(Git 제외)
+- `config.py`: `.env` 로드/검증, `projects.json`·`state.json` 영속 관리, 별칭/경로 파싱, 공용 `ProjectLockManager`
+- `agy_runner.py`: `agy` 비동기 실행, 인자 조립(`AGY_MODE` 등), `-c` 실패 폴백, 원샷 `[새 대화]`, 경과 알림, `taskkill /T /F /PID`, UTF-8/ANSI 정리
+- `git_helper.py`: `create_subprocess_exec`(`shell=False`) 기반 Git 래퍼, 공용 Lock 공유, `status`, `diff` + untracked 표시, 단계별 `add`/`commit`/`push`, `git stash push -u` 되돌리기
+- `bot.py`: 텔레그램 봇 메인, 보안 필터, 인라인 버튼 UI(이모지 없음), 커밋 메시지 상태 머신, 5분 만료 일회용 확인 토큰, 출력 분할/첨부, 단일 인스턴스 잠금
+- `start_bot.bat`: `.venv` 실행, 중복 실행 종료, 비정상 종료 시 5초 대기 후 자동 재시작 루프
+- `tests/test_core.py`: 표준 `unittest` 단위 테스트
+- `logs/vibe-bot.log`: 회전 로그 파일(5MB x 3, Git 제외)
+
+---
+
+## 2. 초기 환경 설정 체크리스트
+
+### 2-1. Python 가상환경 및 패키지 설치
+```powershell
+python -m venv .venv
+.\.venv\Scripts\pip install -r requirements.txt
+```
+- Python 3.10+ (Python 3.14 호환을 위해 `python-telegram-bot>=22.0` 사용).
+
+### 2-2. 텔레그램 봇 토큰 및 본인 Chat ID 확인
+1. 텔레그램에서 `@BotFather`에게 `/newbot`을 보내 봇을 생성하고 `TELEGRAM_BOT_TOKEN`을 발급받습니다.
+2. `@userinfobot`에게 메시지를 보내거나 아래 URL을 열어 본인 숫자 Chat ID를 확인합니다.
+   - `https://api.telegram.org/bot<토큰>/getUpdates` (봇에게 먼저 아무 메시지 전송 후 `message.chat.id` 확인)
+3. `.env.example`을 `.env`로 복사한 뒤 필수 값을 입력합니다.
+   ```powershell
+   Copy-Item .env.example .env
+   ```
+
+### 2-3. Antigravity CLI(`agy`) 사전 준비
+1. 로컬 터미널에서 `agy login`을 실행해 계정 인증을 완료합니다.
+2. `where.exe agy`로 실행 파일 절대 경로를 확인해 `.env`의 `AGY_PATH`에 기입합니다.
+   - 현재 PC 기본 예시: `C:\Users\doohe\AppData\Local\agy\bin\agy.exe`
+3. 필요 시 `~/.gemini/antigravity-cli/settings.json`에서 도구 권한 규칙(`allow`/`ask`/`deny`)을 원격 무인 실행 환경에 맞게 점검합니다.
+
+### 2-4. 실행 테스트 및 단위 테스트
+```powershell
+.\.venv\Scripts\python.exe -m py_compile config.py agy_runner.py git_helper.py bot.py tests\test_core.py
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+.\start_bot.bat
+```
+
+---
+
+## 3. 실행 모드 및 옵션 변경 (`.env`)
+
+코드 수정 없이 `.env` 값만 변경하고 봇을 재시작하면 즉시 반영됩니다. 텔레그램에서 `/config` 명령으로 현재 설정을 조회할 수 있습니다(토큰은 표시되지 않음).
+
+| 키 | 기본값 | 설명 |
+|---|---|---|
+| `AGY_MODE` | `auto` | `auto`, `accept-edits`, `plan`, `default`(빈 값이면 `--mode` 생략) |
+| `AGY_MODEL` | (빈 값) | 미지정 시 `agy` 기본 모델 사용 |
+| `AGY_EFFORT` | (빈 값) | 예: `low`, `medium`, `high`, `xhigh`, `max` |
+| `AGY_SANDBOX` | `false` | `true`면 `--sandbox` 플래그 추가 |
+| `DEFAULT_TIMEOUT_SEC` | `300` | `agy` 1회 실행 타임아웃(초) |
+| `PROGRESS_NOTIFY_SEC` | `60` | 경과 알림 주기(초, `0`이면 비활성화) |
+| `WORKSPACE_ROOT` | (경로) | `[폴더 스캔]`이 탐색할 상위 폴더 |
+
+---
+
+## 4. Windows 10 상시 가동 및 작업 스케줄러 등록
+
+1. **절전 해제:**
+   - Windows 설정 > 시스템 > 전원 및 절전에서 절전 모드를 **안 함**으로 설정합니다.
+   - 장치 관리자 > 네트워크 어댑터 속성 > 전원 관리에서 **전원을 절약하기 위해 컴퓨터가 이 장치를 끌 수 있음**을 해제합니다.
+2. **작업 스케줄러 등록:**
+   - `작업 스케줄러` > `기본 작업 만들기` (이름: `vibe-bot`)
+   - 트리거: **로그온할 때** (필요 시 시스템 시작 시)
+   - 동작: **프로그램 시작** -> 프로그램/스크립트: `C:\...\vibe-bot\start_bot.bat`
+   - **시작 위치(옵션):** 반드시 `C:\...\vibe-bot` 폴더 절대 경로 입력
+   - 주의: 작업 스케줄러에서는 사용자 `PATH`가 누락될 수 있으므로 `.env`에 `AGY_PATH` 절대 경로를 반드시 지정하세요.
+
+---
+
+## 5. Git 안전장치 및 `git stash` 복구 방법
+
+- `[변경 취소]` 버튼은 `git checkout -- .` 대신 **`git stash push -u -m "vibe-bot-revert-YYYYMMDD-HHMMSS"`**를 실행합니다.
+- 추적 파일뿐 아니라 새로 생성된(untracked) 파일도 안전하게 보관되며, `.gitignore`된 `.env` 등은 건드리지 않습니다.
+- 실수로 되돌린 경우 해당 프로젝트 폴더에서 아래 명령으로 복구할 수 있습니다.
+  ```powershell
+  git stash list
+  git stash pop stash@{0}
+  ```
+
+---
+
+## 6. 텔레그램 명령어 및 보안 규칙
+
+- `/start`, `/menu`: 프로젝트 선택 목록 + `[폴더 스캔]` + `[전체 Git 상태]` + `[현재 설정]`
+- `/add <별칭> <폴더경로>`: 공백·따옴표 포함 Windows 경로를 정규화해 `projects.json`에 등록
+- `/del <별칭>`: `projects.json`에서만 제거(실제 로컬 폴더는 삭제하지 않음)
+- `/reload`: 봇 재시작 없이 `projects.json` 다시 읽기
+- `/config`: 토큰을 제외한 현재 적용 설정 조회
+- `/cancel`: 커밋 메시지 직접 입력 대기 상태 취소
+- **보안 규칙:**
+  - `chat.id == TELEGRAM_ALLOWED_CHAT_ID` **AND** `chat.type == "private"`가 아닌 모든 메시지·콜백은 무응답 무시합니다.
+  - `.env`, `projects.json`, `state.json`, `logs/`는 `.gitignore`에 포함되어 있으며 절대 Git에 커밋하지 마세요.
+  - 모든 `agy`/Git subprocess는 `shell=False`(`create_subprocess_exec`)로 실행됩니다.
+  - 위험 작업 확인/강제 중단 버튼에는 5분 만료 일회용 토큰이 적용됩니다.

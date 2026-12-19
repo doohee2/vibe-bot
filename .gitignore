@@ -1,0 +1,21 @@
+# Secrets and local environment
+.env
+.env.*
+!.env.example
+
+# Local runtime data (contains local folder paths and state)
+projects.json
+state.json
+logs/
+
+# Python virtual environment and cache
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Single-instance lock and PID files
+*.lock
+*.pid
