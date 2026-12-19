@@ -270,7 +270,7 @@ class AddCommandAndAliasTests(unittest.TestCase):
             self.assertEqual([e.alias for e in recent], ["p-z", "p-m", "p-k"])
             self.assertEqual([e.alias for e in others], ["p-g", "p-c", "p-a"])
 
-            # Main menu keyboard puts selected banner row first, then recent 3, then 가나다순
+            # Main menu keyboard puts selected banner row first, then recent 3 (with ★), then 가나다순
             selected = entries[0]  # p-z
             menu = VibeBot._build_main_menu_keyboard(
                 entries, selected_entry=selected, recent_aliases=reloaded_st.recent_aliases
@@ -288,6 +288,25 @@ class AddCommandAndAliasTests(unittest.TestCase):
                     "proj:p-a",  # alpha-app
                 ],
             )
+            button_texts = [row[0].text for row in menu.inline_keyboard[:7]]
+            self.assertEqual(
+                button_texts,
+                [
+                    "현재 선택: zeta-app",
+                    "★ zeta-app",
+                    "★ 메모장 (memo)",
+                    "★ 키움 트레이더 (kiwoom)",
+                    "가계부 (budget)",
+                    "캘린더 (schedule)",
+                    "alpha-app",
+                ],
+            )
+
+            menu_text = VibeBot._build_main_menu_text(
+                entries, selected_entry=selected, recent_aliases=reloaded_st.recent_aliases
+            )
+            self.assertIn("[최근 선택]\n★ zeta-app (선택됨)\n★ 메모장 (memo)\n★ 키움 트레이더 (kiwoom)", menu_text)
+            self.assertIn("[가나다순]\n- 가계부 (budget)\n- 캘린더 (schedule)\n- alpha-app", menu_text)
 
             # Removing a recent project lets the 4th recent project step into slot #3
             reloaded_st.remove_recent("p-k")

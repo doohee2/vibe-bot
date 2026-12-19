@@ -404,11 +404,22 @@ class VibeBot:
         selected_entry: ProjectEntry | None = None,
         recent_aliases: list[str] | None = None,
     ) -> InlineKeyboardMarkup:
-        ordered = sort_projects_for_display(projects, recent_aliases or ())
+        recent_projects, other_projects = split_projects_for_display(
+            projects, recent_aliases or ()
+        )
         rows: list[list[InlineKeyboardButton]] = []
         if selected_entry is not None:
             rows.append(cls._build_project_banner_row(selected_entry, prefix="현재 선택"))
-        for entry in ordered:
+        for entry in recent_projects:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        f"★ {entry.display_label}",
+                        callback_data=make_callback_data("proj", entry.alias),
+                    )
+                ]
+            )
+        for entry in other_projects:
             rows.append(
                 [
                     InlineKeyboardButton(
@@ -532,38 +543,45 @@ class VibeBot:
                 reply_markup=markup,
             )
 
+    @staticmethod
+    def _build_main_menu_text(
+        projects: list[ProjectEntry],
+        selected_entry: ProjectEntry | None = None,
+        recent_aliases: list[str] | None = None,
+    ) -> str:
+        if not projects:
+            return (
+                "[프로젝트 목록] 등록된 프로젝트가 없습니다.\n"
+                "[폴더 스캔] 버튼이나 /add <ID> <폴더경로> [| 별칭] 으로 추가하세요."
+            )
+        recent_projects, other_projects = split_projects_for_display(
+            projects, recent_aliases or ()
+        )
+        lines: list[str] = []
+        if selected_entry is not None:
+            lines.append(format_project_banner(selected_entry))
+            lines.append("")
+        lines.append(f"[프로젝트 목록] 등록 {len(projects)}개")
+        if recent_projects:
+            lines.append("[최근 선택]")
+            for p in recent_projects:
+                mark = " (선택됨)" if selected_entry and p.alias == selected_entry.alias else ""
+                lines.append(f"★ {p.display_label}{mark}")
+            if other_projects:
+                lines.append("[가나다순]")
+                for p in other_projects:
+                    lines.append(f"- {p.display_label}")
+        else:
+            for p in other_projects:
+                lines.append(f"- {p.display_label}")
+        return "\n".join(lines)
+
     async def _send_main_menu(self, context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> None:
         projects = self.projects.list_projects()
         selected_alias = self.state.selected_alias
         selected_entry = self.projects.get(selected_alias) if selected_alias else None
         recent_aliases = self.state.recent_aliases
-        if projects:
-            recent_projects, other_projects = split_projects_for_display(
-                projects, recent_aliases
-            )
-            lines: list[str] = []
-            if selected_entry is not None:
-                lines.append(format_project_banner(selected_entry))
-                lines.append("")
-            lines.append(f"[프로젝트 목록] 등록 {len(projects)}개")
-            if recent_projects:
-                lines.append("[최근 선택]")
-                for p in recent_projects:
-                    mark = " (선택됨)" if selected_entry and p.alias == selected_entry.alias else ""
-                    lines.append(f"- {p.display_label}{mark}")
-                if other_projects:
-                    lines.append("[가나다순]")
-                    for p in other_projects:
-                        lines.append(f"- {p.display_label}")
-            else:
-                for p in other_projects:
-                    lines.append(f"- {p.display_label}")
-            header = "\n".join(lines)
-        else:
-            header = (
-                "[프로젝트 목록] 등록된 프로젝트가 없습니다.\n"
-                "[폴더 스캔] 버튼이나 /add <ID> <폴더경로> [| 별칭] 으로 추가하세요."
-            )
+        header = self._build_main_menu_text(projects, selected_entry, recent_aliases)
         await self._send_message(
             context.bot,
             chat_id,
