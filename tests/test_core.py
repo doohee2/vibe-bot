@@ -42,10 +42,11 @@ from config import (
     ProjectEntry,
     ProjectLockManager,
     ProjectStore,
+    clean_title,
     normalize_alias,
     parse_add_command_args,
-    parse_add_command_with_desc,
-    parse_desc_command_args,
+    parse_add_command_with_title,
+    parse_title_command_args,
     resolve_existing_dir,
     validate_alias,
     validate_env_file,
@@ -157,36 +158,60 @@ class AddCommandAndAliasTests(unittest.TestCase):
         self.assertRegex(a2, r"^[A-Za-z0-9_-]{1,24}$")
         self.assertNotEqual(a1, a2)
 
-    def test_add_with_description_and_update_description(self) -> None:
-        alias, raw_path, desc = parse_add_command_with_desc(
+    def test_add_with_title_update_limit_and_legacy_migration(self) -> None:
+        alias, raw_path, title = parse_add_command_with_title(
             r'/add my-app "C:\dev\My App" | 일정 관리 캘린더 웹앱'
         )
         self.assertEqual(alias, "my-app")
         self.assertEqual(raw_path, r"C:\dev\My App")
-        self.assertEqual(desc, "일정 관리 캘린더 웹앱")
+        self.assertEqual(title, "일정 관리 캘린더 웹앱")
 
-        d_alias, d_text = parse_desc_command_args("/desc@vibe my-app   새 설명 텍스트  ")
-        self.assertEqual(d_alias, "my-app")
-        self.assertEqual(d_text, "새 설명 텍스트")
-        _, d_clear = parse_desc_command_args("/desc my-app -")
-        self.assertEqual(d_clear, "")
+        t_alias, t_text = parse_title_command_args("/title@vibe my-app   새 별칭 제목  ")
+        self.assertEqual(t_alias, "my-app")
+        self.assertEqual(t_text, "새 별칭 제목")
+        # Legacy /desc command still supported
+        d_alias, d_text = parse_title_command_args("/desc my-app 구버전 명령")
+        self.assertEqual((d_alias, d_text), ("my-app", "구버전 명령"))
+        _, t_clear = parse_title_command_args("/title my-app -")
+        self.assertEqual(t_clear, "")
+
+        # 30-char limit enforced strictly
+        self.assertEqual(len(clean_title("가" * 30, strict=True)), 30)
+        with self.assertRaises(ValueError):
+            clean_title("가" * 31, strict=True)
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            proj = root / "app"
+            proj = root / "kiwoom-trader"
             proj.mkdir()
+            # Legacy JSON using "description" migrates seamlessly to "title"
+            (root / "projects.json").write_text(
+                f'[{{"alias":"kiwoom-trader","name":"kiwoom-trader","path":"{str(proj).replace(chr(92), chr(92)*2)}","description":"키움증권 트래이더 봇"}}]',
+                encoding="utf-8",
+            )
             store = ProjectStore(root / "projects.json")
-            entry = store.add("app", str(proj), description="초기 설명")
-            self.assertEqual(entry.description, "초기 설명")
+            migrated = store.get("kiwoom-trader")
+            self.assertIsNotNone(migrated)
+            assert migrated is not None
+            self.assertEqual(migrated.title, "키움증권 트래이더 봇")
+            self.assertEqual(migrated.display_label, "키움증권 트래이더 봇 (kiwoom-trader)")
 
-            updated = store.update_description("app", "변경된 설명")
-            self.assertEqual(updated.description, "변경된 설명")
+            # Main menu button uses "별칭 (폴더명)"
+            menu = VibeBot._build_main_menu_keyboard([migrated], selected_entry=migrated)
+            self.assertEqual(menu.inline_keyboard[1][0].text, "키움증권 트래이더 봇 (kiwoom-trader)")
+
+            # Updating and rejecting >30 chars
+            with self.assertRaises(ValueError):
+                store.update_title("kiwoom-trader", "가" * 31)
+            updated = store.update_title("kiwoom-trader", "키움 자동매매 봇")
+            self.assertEqual(updated.title, "키움 자동매매 봇")
 
             reloaded = ProjectStore(root / "projects.json")
-            self.assertEqual(reloaded.get("app").description, "변경된 설명")  # type: ignore[union-attr]
+            self.assertEqual(reloaded.get("kiwoom-trader").title, "키움 자동매매 봇")  # type: ignore[union-attr]
 
-            cleared = reloaded.update_description("app", "-")
-            self.assertEqual(cleared.description, "")
+            cleared = reloaded.update_title("kiwoom-trader", "-")
+            self.assertEqual(cleared.title, "")
+            self.assertEqual(cleared.display_label, "kiwoom-trader")
 
 
 class AgyRunnerLogicTests(unittest.TestCase):
@@ -364,26 +389,26 @@ class FormattingAndTokenTests(unittest.TestCase):
         self.assertEqual(sm.get(), (ChatStateManager.IDLE, None))
         sm.set_awaiting_commit("my-app")
         self.assertEqual(sm.get(), (ChatStateManager.AWAITING_COMMIT_MSG, "my-app"))
-        sm.set_awaiting_desc("my-app")
-        self.assertEqual(sm.get(), (ChatStateManager.AWAITING_PROJECT_DESC, "my-app"))
+        sm.set_awaiting_title("my-app")
+        self.assertEqual(sm.get(), (ChatStateManager.AWAITING_PROJECT_TITLE, "my-app"))
         sm.clear()
         self.assertEqual(sm.get(), (ChatStateManager.IDLE, None))
 
     def test_format_project_banner(self) -> None:
-        e1 = ProjectEntry(alias="cal", name="simple-schedule", path=r"C:\dev\cal")
+        e1 = ProjectEntry(alias="cal", name="simple-schedule", path=r"C:\dev\simple-schedule")
         b1 = format_project_banner(e1)
-        self.assertIn("[ simple-schedule ] (cal)", b1)
-        self.assertNotIn("설명:", b1)
+        self.assertIn("[ simple-schedule ]", b1)
+        self.assertNotIn("폴더:", b1)
 
         e2 = ProjectEntry(
             alias="cal",
             name="simple-schedule",
-            path=r"C:\dev\cal",
-            description="캘린더 일정 앱",
+            path=r"C:\dev\simple-schedule",
+            title="캘린더 일정 앱",
         )
         b2 = format_project_banner(e2)
-        self.assertIn("[ simple-schedule ] (cal)", b2)
-        self.assertIn("설명: 캘린더 일정 앱", b2)
+        self.assertIn("[ 캘린더 일정 앱 ]", b2)
+        self.assertIn("폴더: simple-schedule", b2)
 
     def test_suggest_commit_message(self) -> None:
         self.assertEqual(suggest_commit_message(""), "Update via vibe-bot")

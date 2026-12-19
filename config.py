@@ -249,14 +249,28 @@ class ProjectEntry:
     alias: str
     name: str
     path: str
-    description: str = ""
+    title: str = ""
+
+    @property
+    def folder_name(self) -> str:
+        return Path(self.path).name or self.name or self.alias
+
+    @property
+    def short_title(self) -> str:
+        return self.title or self.folder_name
+
+    @property
+    def display_label(self) -> str:
+        if self.title:
+            return f"{self.title} ({self.folder_name})"
+        return self.folder_name
 
     def to_dict(self) -> dict[str, str]:
         return {
             "alias": self.alias,
             "name": self.name,
             "path": self.path,
-            "description": self.description,
+            "title": self.title,
         }
 
 
@@ -295,68 +309,77 @@ def strip_wrapping_quotes(raw: str) -> str:
     return cleaned
 
 
-MAX_DESCRIPTION_LEN = 200
+MAX_TITLE_LEN = 30
 
 
-def clean_description(raw: str) -> str:
-    """Normalize project description; '-' clears it. Max 200 chars."""
+def clean_title(raw: str, *, strict: bool = False) -> str:
+    """Normalize short project title (alias); '-' clears it. Max 30 chars."""
     cleaned = re.sub(r"\s+", " ", (raw or "")).strip()
     if cleaned == "-":
         return ""
-    if len(cleaned) > MAX_DESCRIPTION_LEN:
-        return cleaned[:MAX_DESCRIPTION_LEN].rstrip()
+    if len(cleaned) > MAX_TITLE_LEN:
+        if strict:
+            raise ValueError(
+                f"별칭은 {MAX_TITLE_LEN}자 이내로 입력해 주세요. (현재 {len(cleaned)}자)"
+            )
+        return cleaned[:MAX_TITLE_LEN].rstrip()
     return cleaned
 
 
-def parse_add_command_with_desc(raw_text: str) -> tuple[str, str, str]:
-    """Parse '/add <alias> <folder path> [| <description>]'."""
+def parse_add_command_with_title(raw_text: str) -> tuple[str, str, str]:
+    """Parse '/add <id> <folder path> [| <title>]'."""
     text = raw_text.strip()
     if text.startswith("/add"):
         # Remove leading command token (/add or /add@botname)
         parts = text.split(None, 1)
         if len(parts) < 2:
-            raise ValueError("사용법: /add <별칭> <폴더경로> [| 설명]")
+            raise ValueError("사용법: /add <ID> <폴더경로> [| 별칭]")
         text = parts[1].strip()
 
     tokens = text.split(None, 1)
     if len(tokens) < 2:
-        raise ValueError("사용법: /add <별칭> <폴더경로> [| 설명]")
+        raise ValueError("사용법: /add <ID> <폴더경로> [| 별칭]")
 
     alias = validate_alias(tokens[0])
     remainder = tokens[1].strip()
     if "|" in remainder:
-        path_part, desc_part = remainder.split("|", 1)
+        path_part, title_part = remainder.split("|", 1)
         raw_path = strip_wrapping_quotes(path_part)
-        description = clean_description(desc_part)
+        title = clean_title(title_part, strict=True)
     else:
         raw_path = strip_wrapping_quotes(remainder)
-        description = ""
+        title = ""
     if not raw_path:
         raise ValueError("폴더 경로가 비어 있습니다.")
-    return alias, raw_path, description
+    return alias, raw_path, title
+
+
+def parse_add_command_with_desc(raw_text: str) -> tuple[str, str, str]:
+    """Backward-compatible alias for parse_add_command_with_title."""
+    return parse_add_command_with_title(raw_text)
 
 
 def parse_add_command_args(raw_text: str) -> tuple[str, str]:
-    """Parse '/add <alias> <folder path with optional spaces and quotes>'."""
-    alias, raw_path, _ = parse_add_command_with_desc(raw_text)
+    """Parse '/add <id> <folder path with optional spaces and quotes>'."""
+    alias, raw_path, _ = parse_add_command_with_title(raw_text)
     return alias, raw_path
 
 
-def parse_desc_command_args(raw_text: str) -> tuple[str, str]:
-    """Parse '/desc <alias> <description>' ('-' clears description)."""
+def parse_title_command_args(raw_text: str) -> tuple[str, str]:
+    """Parse '/title <id> <title>' or legacy '/desc <id> <title>' ('-' clears title)."""
     text = raw_text.strip()
-    if text.startswith("/desc"):
+    if text.startswith("/title") or text.startswith("/desc"):
         parts = text.split(None, 1)
         if len(parts) < 2:
-            raise ValueError("사용법: /desc <별칭> <설명> (삭제는 - 입력)")
+            raise ValueError("사용법: /title <ID> <별칭> (30자 이내, 삭제는 - 입력)")
         text = parts[1].strip()
 
     tokens = text.split(None, 1)
     if len(tokens) < 2:
-        raise ValueError("사용법: /desc <별칭> <설명> (삭제는 - 입력)")
+        raise ValueError("사용법: /title <ID> <별칭> (30자 이내, 삭제는 - 입력)")
     alias = validate_alias(tokens[0])
-    description = clean_description(tokens[1])
-    return alias, description
+    title = clean_title(tokens[1], strict=True)
+    return alias, title
 
 
 def resolve_existing_dir(raw_path: str) -> Path:
@@ -398,9 +421,10 @@ class ProjectStore:
             seen_aliases.add(alias.lower())
             proj_path = str(Path(str(item.get("path", ""))).expanduser().resolve())
             name = str(item.get("name") or Path(proj_path).name or alias)
-            description = clean_description(str(item.get("description") or ""))
+            raw_title = item.get("title") if "title" in item else item.get("description", "")
+            title = clean_title(str(raw_title or ""), strict=False)
             loaded.append(
-                ProjectEntry(alias=alias, name=name, path=proj_path, description=description)
+                ProjectEntry(alias=alias, name=name, path=proj_path, title=title)
             )
         self._projects = loaded
         return list(self._projects)
@@ -430,41 +454,41 @@ class ProjectStore:
         alias: str,
         raw_path: str,
         name: str | None = None,
-        description: str = "",
+        title: str = "",
     ) -> ProjectEntry:
         clean_alias = validate_alias(alias)
         resolved = resolve_existing_dir(raw_path)
         if self.get(clean_alias) is not None:
-            raise ValueError(f"이미 등록된 별칭입니다: {clean_alias}")
+            raise ValueError(f"이미 등록된 ID입니다: {clean_alias}")
         existing = self.find_by_path(resolved)
         if existing is not None:
-            raise ValueError(f"이미 등록된 경로입니다 (별칭: {existing.alias}).")
+            raise ValueError(f"이미 등록된 경로입니다 (ID: {existing.alias}).")
         entry = ProjectEntry(
             alias=clean_alias,
             name=(name.strip() if name and name.strip() else resolved.name or clean_alias),
             path=str(resolved),
-            description=clean_description(description),
+            title=clean_title(title, strict=True),
         )
         self._projects.append(entry)
         self.save()
         return entry
 
-    def update_description(self, alias: str, description: str) -> ProjectEntry:
-        """Update description for an existing project ('-' or empty clears it)."""
+    def update_title(self, alias: str, title: str) -> ProjectEntry:
+        """Update short title (max 30 chars) for an existing project ('-' clears it)."""
         target = alias.strip().lower()
-        cleaned = clean_description(description)
+        cleaned = clean_title(title, strict=True)
         for idx, entry in enumerate(self._projects):
             if entry.alias.lower() == target:
                 updated = ProjectEntry(
                     alias=entry.alias,
                     name=entry.name,
                     path=entry.path,
-                    description=cleaned,
+                    title=cleaned,
                 )
                 self._projects[idx] = updated
                 self.save()
                 return updated
-        raise ValueError(f"등록되지 않은 별칭입니다: {alias}")
+        raise ValueError(f"등록되지 않은 ID입니다: {alias}")
 
     def delete(self, alias: str) -> ProjectEntry:
         """Remove entry from projects.json only. Never deletes local folders."""

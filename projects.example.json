@@ -3,12 +3,12 @@
     "alias": "my-app",
     "name": "My App",
     "path": "C:\\dev\\my-app",
-    "description": "메인 웹 서비스 프로젝트"
+    "title": "메인 웹 서비스"
   },
   {
     "alias": "vibe-bot",
     "name": "vibe-bot",
     "path": "C:\\Users\\YOUR_NAME\\OneDrive\\Desktop\\바이브코딩\\vibe-bot",
-    "description": "텔레그램 원격 agy 제어 봇"
+    "title": "텔레그램 원격 제어 봇"
   }
 ]

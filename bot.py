@@ -29,14 +29,15 @@ from telegram.ext import (
 from agy_runner import AgyResult, AgyRunner
 from config import (
     AppConfig,
+    MAX_TITLE_LEN,
     ProjectBusyError,
     ProjectEntry,
     ProjectLockManager,
     ProjectStore,
     StateStore,
     load_config,
-    parse_add_command_with_desc,
-    parse_desc_command_args,
+    parse_add_command_with_title,
+    parse_title_command_args,
     validate_env_file,
 )
 from git_helper import GitHelper, suggest_commit_message
@@ -210,19 +211,19 @@ class ActionTokenStore:
 def format_project_banner(entry: ProjectEntry) -> str:
     """Prominent plain-text header banner shown at the top of project messages."""
     bar = "━━━━━━━━━━━━━━━━━━━━"
-    lines = [bar, f"[ {entry.name} ] ({entry.alias})"]
-    if entry.description:
-        lines.append(f"설명: {entry.description}")
-    lines.append(bar)
+    if entry.title:
+        lines = [bar, f"[ {entry.title} ]", f"폴더: {entry.folder_name}", bar]
+    else:
+        lines = [bar, f"[ {entry.folder_name} ]", bar]
     return "\n".join(lines)
 
 
 class ChatStateManager:
-    """Tracks chat input state: IDLE, AWAITING_COMMIT_MSG, or AWAITING_PROJECT_DESC."""
+    """Tracks chat input state: IDLE, AWAITING_COMMIT_MSG, or AWAITING_PROJECT_TITLE."""
 
     IDLE = "IDLE"
     AWAITING_COMMIT_MSG = "AWAITING_COMMIT_MSG"
-    AWAITING_PROJECT_DESC = "AWAITING_PROJECT_DESC"
+    AWAITING_PROJECT_TITLE = "AWAITING_PROJECT_TITLE"
 
     def __init__(self) -> None:
         self._state: str = self.IDLE
@@ -235,8 +236,8 @@ class ChatStateManager:
         self._state = self.AWAITING_COMMIT_MSG
         self._target_alias = alias
 
-    def set_awaiting_desc(self, alias: str) -> None:
-        self._state = self.AWAITING_PROJECT_DESC
+    def set_awaiting_title(self, alias: str) -> None:
+        self._state = self.AWAITING_PROJECT_TITLE
         self._target_alias = alias
 
     def clear(self) -> None:
@@ -385,7 +386,8 @@ class VibeBot:
     def _build_project_banner_row(
         entry: ProjectEntry, prefix: str = "프로젝트"
     ) -> list[InlineKeyboardButton]:
-        label = entry.name if len(entry.name) <= 20 else entry.name[:17] + "..."
+        base_label = entry.short_title
+        label = base_label if len(base_label) <= 24 else base_label[:21] + "..."
         return [
             InlineKeyboardButton(
                 f"{prefix}: [ {label} ] 기본 정보",
@@ -406,7 +408,7 @@ class VibeBot:
             rows.append(
                 [
                     InlineKeyboardButton(
-                        f"{entry.name} ({entry.alias})",
+                        entry.display_label,
                         callback_data=make_callback_data("proj", entry.alias),
                     )
                 ]
@@ -437,7 +439,7 @@ class VibeBot:
                 ],
                 [
                     InlineKeyboardButton(new_label, callback_data=make_callback_data("act:new", alias)),
-                    InlineKeyboardButton("설명 설정", callback_data=make_callback_data("act:desc", alias)),
+                    InlineKeyboardButton("별칭 설정", callback_data=make_callback_data("act:title", alias)),
                 ],
                 [
                     InlineKeyboardButton("프로젝트 목록", callback_data=make_callback_data("menu", "list")),
@@ -538,13 +540,12 @@ class VibeBot:
             lines.append(f"[프로젝트 목록] 등록 {len(projects)}개")
             for p in projects:
                 mark = " (선택됨)" if selected_entry and p.alias == selected_entry.alias else ""
-                desc = f" — {p.description}" if p.description else ""
-                lines.append(f"- {p.name} ({p.alias}){mark}{desc}")
+                lines.append(f"- {p.display_label}{mark}")
             header = "\n".join(lines)
         else:
             header = (
                 "[프로젝트 목록] 등록된 프로젝트가 없습니다.\n"
-                "[폴더 스캔] 버튼이나 /add <별칭> <폴더경로> [| 설명] 으로 추가하세요."
+                "[폴더 스캔] 버튼이나 /add <ID> <폴더경로> [| 별칭] 으로 추가하세요."
             )
         await self._send_message(
             context.bot,
@@ -566,7 +567,8 @@ class VibeBot:
         busy_text = "실행 중" if self.lock_manager.is_busy(entry.path) else "대기"
         lines = [
             format_project_banner(entry),
-            f"설명: {entry.description or '(미설정 — [설명 설정] 또는 /desc 명령)'}",
+            f"별칭: {entry.title or '(미설정 — [별칭 설정] 또는 /title 명령)'}",
+            f"폴더명: {entry.folder_name} (ID: {entry.alias})",
             f"경로: {entry.path}",
             f"상태: {busy_text} / 대화 모드: {mode_text} / AGY_MODE: {self.config.effective_agy_mode_label()}",
             "",
@@ -647,11 +649,11 @@ class VibeBot:
         for entry in projects:
             summary = await self.git.get_project_summary(entry.path)
             if not summary.is_repo:
-                sections.append(f"\n- {entry.name} ({entry.alias}): {summary.error}")
+                sections.append(f"\n- {entry.display_label}: {summary.error}")
             else:
                 changed = len([ln for ln in summary.status_short.splitlines() if ln.strip()])
                 sections.append(
-                    f"\n- {entry.name} ({entry.alias}) [{summary.branch}] "
+                    f"\n- {entry.display_label} [{summary.branch}] "
                     f"변경 {changed}건 | {summary.last_commit or '(커밋 없음)'}"
                 )
         await self._send_long_text(
@@ -1009,41 +1011,41 @@ class VibeBot:
         raw_text = update.effective_message.text if update.effective_message else ""
         logger.info("[TG IN] CMD chat=%s | %s", chat_id, format_log_preview(raw_text))
         try:
-            alias, raw_path, description = parse_add_command_with_desc(raw_text)
-            entry = self.projects.add(alias=alias, raw_path=raw_path, description=description)
+            alias, raw_path, title = parse_add_command_with_title(raw_text)
+            entry = self.projects.add(alias=alias, raw_path=raw_path, title=title)
         except ValueError as exc:
             await self._send_message(context.bot, chat_id, str(exc))
             return
         selected_alias = self.state.selected_alias
         selected_entry = self.projects.get(selected_alias) if selected_alias else None
-        desc_line = f"\n설명: {entry.description}" if entry.description else ""
+        title_line = f"\n별칭: {entry.title}" if entry.title else ""
         await self._send_message(
             context.bot,
             chat_id,
-            f"프로젝트를 등록했습니다.\n별칭: {entry.alias}\n이름: {entry.name}\n경로: {entry.path}{desc_line}",
+            f"프로젝트를 등록했습니다.\n표시 이름: {entry.display_label}{title_line}\nID: {entry.alias}\n경로: {entry.path}",
             reply_markup=self._build_main_menu_keyboard(
                 self.projects.list_projects(), selected_entry
             ),
         )
 
-    async def cmd_desc(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    async def cmd_title(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_allowed_update(update):
             return
         chat_id = update.effective_chat.id  # type: ignore[union-attr]
         raw_text = update.effective_message.text if update.effective_message else ""
         logger.info("[TG IN] CMD chat=%s | %s", chat_id, format_log_preview(raw_text))
         try:
-            alias, description = parse_desc_command_args(raw_text)
-            entry = self.projects.update_description(alias, description)
+            alias, title = parse_title_command_args(raw_text)
+            entry = self.projects.update_title(alias, title)
         except ValueError as exc:
             await self._send_message(context.bot, chat_id, str(exc))
             return
         msg = (
             f"{format_project_banner(entry)}\n"
             + (
-                f"설명을 저장했습니다: {entry.description}"
-                if entry.description
-                else "설명을 삭제했습니다."
+                f"별칭을 저장했습니다: {entry.title}\n목록 표시: {entry.display_label}"
+                if entry.title
+                else "별칭을 삭제했습니다."
             )
         )
         await self._send_message(
@@ -1118,12 +1120,12 @@ class VibeBot:
                 chat_id,
                 "커밋 메시지 입력 대기를 취소했습니다. 일반 명령 모드로 복귀했습니다.",
             )
-        elif state == ChatStateManager.AWAITING_PROJECT_DESC:
+        elif state == ChatStateManager.AWAITING_PROJECT_TITLE:
             self.chat_state.clear()
             await self._send_message(
                 context.bot,
                 chat_id,
-                "프로젝트 설명 입력 대기를 취소했습니다. 일반 명령 모드로 복귀했습니다.",
+                "프로젝트 별칭 입력 대기를 취소했습니다. 일반 명령 모드로 복귀했습니다.",
             )
         else:
             await self._send_message(context.bot, chat_id, "취소할 입력 대기 상태가 없습니다.")
@@ -1203,7 +1205,7 @@ class VibeBot:
                         self._build_project_banner_row(entry),
                         [
                             InlineKeyboardButton(
-                                "설명 입력", callback_data=make_callback_data("act:desc", entry.alias)
+                                "별칭 입력", callback_data=make_callback_data("act:title", entry.alias)
                             )
                         ],
                     ]
@@ -1244,17 +1246,18 @@ class VibeBot:
                     reply_markup=self._build_done_keyboard(entry),
                 )
                 return
-            if action == "desc":
-                self.chat_state.set_awaiting_desc(entry.alias)
-                current_desc = entry.description or "(없음)"
+            if action in ("title", "desc"):
+                self.chat_state.set_awaiting_title(entry.alias)
+                current_title = entry.title or "(미설정)"
                 await self._send_message(
                     context.bot,
                     chat_id,
                     (
                         f"{format_project_banner(entry)}\n"
-                        f"[설명 설정]\n현재 설명: {current_desc}\n\n"
-                        "새 설명을 텍스트로 입력하세요.\n"
-                        "(설명 삭제: - / 취소: /cancel)"
+                        f"[별칭 설정]\n현재 별칭: {current_title}\n"
+                        f"폴더명: {entry.folder_name}\n\n"
+                        f"목록에 먼저 표시할 짧은 별칭을 {MAX_TITLE_LEN}자 이내로 입력하세요.\n"
+                        "(별칭 삭제: - / 취소: /cancel)"
                     ),
                 )
                 return
@@ -1508,21 +1511,31 @@ class VibeBot:
             )
             return
 
-        if state == ChatStateManager.AWAITING_PROJECT_DESC:
-            self.chat_state.clear()
+        if state == ChatStateManager.AWAITING_PROJECT_TITLE:
             try:
-                entry = self.projects.update_description(target_alias or "", user_text)
+                entry = self.projects.update_title(target_alias or "", user_text)
             except ValueError as exc:
-                await self._send_message(context.bot, chat_id, str(exc))
+                msg = str(exc)
+                if "이내" in msg:
+                    # Keep awaiting title so user can re-enter a shorter one
+                    await self._send_message(
+                        context.bot,
+                        chat_id,
+                        f"{msg}\n다시 입력하거나 취소하려면 /cancel 을 입력하세요.",
+                    )
+                else:
+                    self.chat_state.clear()
+                    await self._send_message(context.bot, chat_id, msg)
                 return
+            self.chat_state.clear()
             await self._send_message(
                 context.bot,
                 chat_id,
                 f"{format_project_banner(entry)}\n"
                 + (
-                    f"설명을 저장했습니다: {entry.description}"
-                    if entry.description
-                    else "설명을 삭제했습니다."
+                    f"별칭을 저장했습니다: {entry.title}\n목록 표시: {entry.display_label}"
+                    if entry.title
+                    else "별칭을 삭제했습니다."
                 ),
             )
             await self._send_project_detail(context, chat_id, entry)
@@ -1767,7 +1780,7 @@ def build_application(bot: VibeBot) -> Application:
     )
     app.add_handler(CommandHandler(["start", "menu"], bot.cmd_start))
     app.add_handler(CommandHandler("add", bot.cmd_add))
-    app.add_handler(CommandHandler("desc", bot.cmd_desc))
+    app.add_handler(CommandHandler(["title", "desc"], bot.cmd_title))
     app.add_handler(CommandHandler("del", bot.cmd_del))
     app.add_handler(CommandHandler("reload", bot.cmd_reload))
     app.add_handler(CommandHandler("config", bot.cmd_config))
