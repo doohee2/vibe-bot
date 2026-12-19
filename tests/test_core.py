@@ -196,9 +196,24 @@ class AddCommandAndAliasTests(unittest.TestCase):
             self.assertEqual(migrated.title, "키움증권 트래이더 봇")
             self.assertEqual(migrated.display_label, "키움증권 트래이더 봇 (kiwoom-trader)")
 
-            # Main menu button uses "별칭 (폴더명)"
+            # Main menu & selected project banner buttons use "별칭 (폴더명)"
             menu = VibeBot._build_main_menu_keyboard([migrated], selected_entry=migrated)
+            self.assertEqual(
+                menu.inline_keyboard[0][0].text,
+                "현재 선택: 키움증권 트래이더 봇 (kiwoom-trader)",
+            )
             self.assertEqual(menu.inline_keyboard[1][0].text, "키움증권 트래이더 봇 (kiwoom-trader)")
+
+            proj_kb = VibeBot._build_project_keyboard(migrated, new_armed=False)
+            self.assertEqual(
+                proj_kb.inline_keyboard[0][0].text,
+                "키움증권 트래이더 봇 (kiwoom-trader)",
+            )
+            done_kb = VibeBot._build_done_keyboard(migrated)
+            self.assertEqual(
+                done_kb.inline_keyboard[0][0].text,
+                "키움증권 트래이더 봇 (kiwoom-trader)",
+            )
 
             # Updating and rejecting >30 chars
             with self.assertRaises(ValueError):
@@ -212,6 +227,10 @@ class AddCommandAndAliasTests(unittest.TestCase):
             cleared = reloaded.update_title("kiwoom-trader", "-")
             self.assertEqual(cleared.title, "")
             self.assertEqual(cleared.display_label, "kiwoom-trader")
+            self.assertEqual(
+                VibeBot._build_project_keyboard(cleared, new_armed=False).inline_keyboard[0][0].text,
+                "kiwoom-trader",
+            )
 
 
 class AgyRunnerLogicTests(unittest.TestCase):

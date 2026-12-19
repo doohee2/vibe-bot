@@ -384,13 +384,13 @@ class VibeBot:
 
     @staticmethod
     def _build_project_banner_row(
-        entry: ProjectEntry, prefix: str = "프로젝트"
+        entry: ProjectEntry, prefix: str = ""
     ) -> list[InlineKeyboardButton]:
-        base_label = entry.short_title
-        label = base_label if len(base_label) <= 24 else base_label[:21] + "..."
+        label = entry.display_label
+        text = f"{prefix}: {label}" if prefix else label
         return [
             InlineKeyboardButton(
-                f"{prefix}: [ {label} ] 기본 정보",
+                text,
                 callback_data=make_callback_data("proj", entry.alias),
             )
         ]
