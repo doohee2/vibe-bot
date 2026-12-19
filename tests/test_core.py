@@ -42,12 +42,15 @@ from config import (
     ProjectEntry,
     ProjectLockManager,
     ProjectStore,
+    StateStore,
     clean_title,
     normalize_alias,
     parse_add_command_args,
     parse_add_command_with_title,
     parse_title_command_args,
     resolve_existing_dir,
+    sort_projects_for_display,
+    split_projects_for_display,
     validate_alias,
     validate_env_file,
 )
@@ -231,6 +234,65 @@ class AddCommandAndAliasTests(unittest.TestCase):
                 VibeBot._build_project_keyboard(cleared, new_armed=False).inline_keyboard[0][0].text,
                 "kiwoom-trader",
             )
+
+    def test_project_list_sorting_recent_top3_and_korean_alphabetical(self) -> None:
+        entries = [
+            ProjectEntry(alias="p-z", name="zeta-app", path=r"C:\dev\zeta-app"),
+            ProjectEntry(alias="p-a", name="alpha-app", path=r"C:\dev\alpha-app"),
+            ProjectEntry(alias="p-k", name="kiwoom", path=r"C:\dev\kiwoom", title="키움 트레이더"),
+            ProjectEntry(alias="p-g", name="budget", path=r"C:\dev\budget", title="가계부"),
+            ProjectEntry(alias="p-c", name="schedule", path=r"C:\dev\schedule", title="캘린더"),
+            ProjectEntry(alias="p-m", name="memo", path=r"C:\dev\memo", title="메모장"),
+        ]
+
+        # Without recent history: Hangul (가나다순, 별칭 포함) then English (ABC순)
+        ordered_default = sort_projects_for_display(entries)
+        self.assertEqual(
+            [e.alias for e in ordered_default],
+            ["p-g", "p-m", "p-c", "p-k", "p-a", "p-z"],
+        )
+
+        # Recent selections persist in StateStore, dedupe on re-select, and cap top 3 in display
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            st = StateStore(state_path)
+            st.set_selected("p-a")
+            st.set_selected("p-z")
+            st.set_selected("p-k")
+            st.set_selected("p-m")
+            st.set_selected("p-z")  # Moves p-z back to #1 without duplicating
+            self.assertEqual(st.recent_aliases, ["p-z", "p-m", "p-k", "p-a"])
+
+            reloaded_st = StateStore(state_path)
+            self.assertEqual(reloaded_st.recent_aliases, ["p-z", "p-m", "p-k", "p-a"])
+
+            recent, others = split_projects_for_display(entries, reloaded_st.recent_aliases)
+            self.assertEqual([e.alias for e in recent], ["p-z", "p-m", "p-k"])
+            self.assertEqual([e.alias for e in others], ["p-g", "p-c", "p-a"])
+
+            # Main menu keyboard puts selected banner row first, then recent 3, then 가나다순
+            selected = entries[0]  # p-z
+            menu = VibeBot._build_main_menu_keyboard(
+                entries, selected_entry=selected, recent_aliases=reloaded_st.recent_aliases
+            )
+            button_callbacks = [row[0].callback_data for row in menu.inline_keyboard[:7]]
+            self.assertEqual(
+                button_callbacks,
+                [
+                    "proj:p-z",  # 현재 선택 banner
+                    "proj:p-z",  # recent #1
+                    "proj:p-m",  # recent #2
+                    "proj:p-k",  # recent #3
+                    "proj:p-g",  # 가계부
+                    "proj:p-c",  # 캘린더
+                    "proj:p-a",  # alpha-app
+                ],
+            )
+
+            # Removing a recent project lets the 4th recent project step into slot #3
+            reloaded_st.remove_recent("p-k")
+            recent_after, _ = split_projects_for_display(entries, reloaded_st.recent_aliases)
+            self.assertEqual([e.alias for e in recent_after], ["p-z", "p-m", "p-a"])
 
 
 class AgyRunnerLogicTests(unittest.TestCase):

@@ -38,6 +38,8 @@ from config import (
     load_config,
     parse_add_command_with_title,
     parse_title_command_args,
+    sort_projects_for_display,
+    split_projects_for_display,
     validate_env_file,
 )
 from git_helper import GitHelper, suggest_commit_message
@@ -400,11 +402,13 @@ class VibeBot:
         cls,
         projects: list[ProjectEntry],
         selected_entry: ProjectEntry | None = None,
+        recent_aliases: list[str] | None = None,
     ) -> InlineKeyboardMarkup:
+        ordered = sort_projects_for_display(projects, recent_aliases or ())
         rows: list[list[InlineKeyboardButton]] = []
         if selected_entry is not None:
             rows.append(cls._build_project_banner_row(selected_entry, prefix="현재 선택"))
-        for entry in projects:
+        for entry in ordered:
             rows.append(
                 [
                     InlineKeyboardButton(
@@ -532,15 +536,28 @@ class VibeBot:
         projects = self.projects.list_projects()
         selected_alias = self.state.selected_alias
         selected_entry = self.projects.get(selected_alias) if selected_alias else None
+        recent_aliases = self.state.recent_aliases
         if projects:
+            recent_projects, other_projects = split_projects_for_display(
+                projects, recent_aliases
+            )
             lines: list[str] = []
             if selected_entry is not None:
                 lines.append(format_project_banner(selected_entry))
                 lines.append("")
             lines.append(f"[프로젝트 목록] 등록 {len(projects)}개")
-            for p in projects:
-                mark = " (선택됨)" if selected_entry and p.alias == selected_entry.alias else ""
-                lines.append(f"- {p.display_label}{mark}")
+            if recent_projects:
+                lines.append("[최근 선택]")
+                for p in recent_projects:
+                    mark = " (선택됨)" if selected_entry and p.alias == selected_entry.alias else ""
+                    lines.append(f"- {p.display_label}{mark}")
+                if other_projects:
+                    lines.append("[가나다순]")
+                    for p in other_projects:
+                        lines.append(f"- {p.display_label}")
+            else:
+                for p in other_projects:
+                    lines.append(f"- {p.display_label}")
             header = "\n".join(lines)
         else:
             header = (
@@ -551,7 +568,9 @@ class VibeBot:
             context.bot,
             chat_id,
             header,
-            reply_markup=self._build_main_menu_keyboard(projects, selected_entry),
+            reply_markup=self._build_main_menu_keyboard(
+                projects, selected_entry, recent_aliases
+            ),
         )
 
     async def _send_project_detail(
@@ -641,7 +660,9 @@ class VibeBot:
         )
 
     async def _send_all_git_status(self, context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> None:
-        projects = self.projects.list_projects()
+        projects = sort_projects_for_display(
+            self.projects.list_projects(), self.state.recent_aliases
+        )
         if not projects:
             await self._send_message(context.bot, chat_id, "등록된 프로젝트가 없습니다.")
             return
@@ -1024,7 +1045,7 @@ class VibeBot:
             chat_id,
             f"프로젝트를 등록했습니다.\n표시 이름: {entry.display_label}{title_line}\nID: {entry.alias}\n경로: {entry.path}",
             reply_markup=self._build_main_menu_keyboard(
-                self.projects.list_projects(), selected_entry
+                self.projects.list_projects(), selected_entry, self.state.recent_aliases
             ),
         )
 
@@ -1074,6 +1095,7 @@ class VibeBot:
             return
         if self.state.selected_alias and self.state.selected_alias.lower() == removed.alias.lower():
             self.state.set_selected(None)
+        self.state.remove_recent(removed.alias)
         await self._send_message(
             context.bot,
             chat_id,
@@ -1093,11 +1115,15 @@ class VibeBot:
         except Exception as exc:
             await self._send_message(context.bot, chat_id, f"projects.json 읽기 실패: {exc}")
             return
+        selected_alias = self.state.selected_alias
+        selected_entry = self.projects.get(selected_alias) if selected_alias else None
         await self._send_message(
             context.bot,
             chat_id,
             f"projects.json을 다시 불러왔습니다. (등록 {len(loaded)}개)",
-            reply_markup=self._build_main_menu_keyboard(loaded),
+            reply_markup=self._build_main_menu_keyboard(
+                loaded, selected_entry, self.state.recent_aliases
+            ),
         )
 
     async def cmd_config(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1198,6 +1224,13 @@ class VibeBot:
             except ValueError as exc:
                 await self._send_message(context.bot, chat_id, str(exc))
                 return
+            if not registered:
+                if (
+                    self.state.selected_alias
+                    and self.state.selected_alias.lower() == entry.alias.lower()
+                ):
+                    self.state.set_selected(None)
+                self.state.remove_recent(entry.alias)
             action = "등록" if registered else "해제"
             reg_markup = (
                 InlineKeyboardMarkup(
@@ -1547,7 +1580,9 @@ class VibeBot:
                 context.bot,
                 chat_id,
                 "먼저 프로젝트를 선택하세요.",
-                reply_markup=self._build_main_menu_keyboard(self.projects.list_projects()),
+                reply_markup=self._build_main_menu_keyboard(
+                    self.projects.list_projects(), recent_aliases=self.state.recent_aliases
+                ),
             )
             return
 
@@ -1558,7 +1593,9 @@ class VibeBot:
                 context.bot,
                 chat_id,
                 f"선택된 프로젝트({selected_alias})를 찾을 수 없습니다. 다시 선택하세요.",
-                reply_markup=self._build_main_menu_keyboard(self.projects.list_projects()),
+                reply_markup=self._build_main_menu_keyboard(
+                    self.projects.list_projects(), recent_aliases=self.state.recent_aliases
+                ),
             )
             return
 

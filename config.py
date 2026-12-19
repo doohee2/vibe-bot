@@ -16,6 +16,8 @@ from dotenv import dotenv_values, load_dotenv
 ALIAS_RE = re.compile(r"^[A-Za-z0-9_-]{1,24}$")
 ALLOWED_AGY_MODES = {"auto", "accept-edits", "plan", "default", ""}
 MAX_ALIAS_LEN = 24
+RECENT_PROJECTS_LIMIT = 3
+MAX_STORED_RECENT_ALIASES = 10
 
 
 class ProjectBusyError(RuntimeError):
@@ -529,12 +531,76 @@ class ProjectStore:
         return matches
 
 
+def korean_sort_key(text: str) -> tuple[tuple[int, str], ...]:
+    """Sort key ordering Hangul (가나다순) first, then Latin (ABC), digits, and others."""
+    key: list[tuple[int, str]] = []
+    for ch in (text or "").casefold():
+        if "가" <= ch <= "힣" or "ㄱ" <= ch <= "ㅣ":
+            key.append((0, ch))
+        elif "a" <= ch <= "z":
+            key.append((1, ch))
+        elif "0" <= ch <= "9":
+            key.append((2, ch))
+        else:
+            key.append((3, ch))
+    return tuple(key)
+
+
+def split_projects_for_display(
+    projects: Iterable[ProjectEntry],
+    recent_aliases: Iterable[str] = (),
+    *,
+    recent_limit: int = RECENT_PROJECTS_LIMIT,
+) -> tuple[list[ProjectEntry], list[ProjectEntry]]:
+    """Split projects into (recent up to recent_limit, remaining sorted in 가나다순 by display_label)."""
+    all_projects = list(projects)
+    by_alias = {p.alias.lower(): p for p in all_projects}
+
+    recent: list[ProjectEntry] = []
+    recent_keys: set[str] = set()
+    limit = max(0, recent_limit)
+    for raw_alias in recent_aliases:
+        if len(recent) >= limit:
+            break
+        key = str(raw_alias).strip().lower()
+        if not key or key in recent_keys:
+            continue
+        entry = by_alias.get(key)
+        if entry is not None:
+            recent.append(entry)
+            recent_keys.add(key)
+
+    others = [p for p in all_projects if p.alias.lower() not in recent_keys]
+    others.sort(
+        key=lambda p: (
+            korean_sort_key(p.display_label),
+            korean_sort_key(p.folder_name),
+            p.alias.casefold(),
+        )
+    )
+    return recent, others
+
+
+def sort_projects_for_display(
+    projects: Iterable[ProjectEntry],
+    recent_aliases: Iterable[str] = (),
+    *,
+    recent_limit: int = RECENT_PROJECTS_LIMIT,
+) -> list[ProjectEntry]:
+    """Return recent projects (up to recent_limit) first, then remaining in 가나다순."""
+    recent, others = split_projects_for_display(
+        projects, recent_aliases, recent_limit=recent_limit
+    )
+    return recent + others
+
+
 class StateStore:
-    """Persists selected project alias, one-shot new-session flags, and last prompts."""
+    """Persists selected project alias, recent selection order, one-shot new-session flags, and last prompts."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
         self.selected_alias: str | None = None
+        self.recent_aliases: list[str] = []
         self.new_session_flags: dict[str, bool] = {}
         self.last_prompts: dict[str, str] = {}
         self.load()
@@ -550,6 +616,20 @@ class StateStore:
             return
         selected = raw.get("selected_alias")
         self.selected_alias = str(selected) if selected else None
+
+        raw_recent = raw.get("recent_aliases")
+        loaded_recent: list[str] = []
+        seen: set[str] = set()
+        if isinstance(raw_recent, list):
+            for item in raw_recent:
+                alias_str = str(item).strip()
+                if alias_str and alias_str.lower() not in seen:
+                    loaded_recent.append(alias_str)
+                    seen.add(alias_str.lower())
+        if self.selected_alias and self.selected_alias.lower() not in seen:
+            loaded_recent.insert(0, self.selected_alias)
+        self.recent_aliases = loaded_recent[:MAX_STORED_RECENT_ALIASES]
+
         flags = raw.get("new_session_flags")
         if isinstance(flags, dict):
             self.new_session_flags = {str(k): bool(v) for k, v in flags.items()}
@@ -562,6 +642,7 @@ class StateStore:
             self.path,
             {
                 "selected_alias": self.selected_alias,
+                "recent_aliases": self.recent_aliases,
                 "new_session_flags": self.new_session_flags,
                 "last_prompts": self.last_prompts,
             },
@@ -569,7 +650,20 @@ class StateStore:
 
     def set_selected(self, alias: str | None) -> None:
         self.selected_alias = alias
+        if alias:
+            target = alias.lower()
+            self.recent_aliases = [
+                alias,
+                *[a for a in self.recent_aliases if a.lower() != target],
+            ][:MAX_STORED_RECENT_ALIASES]
         self.save()
+
+    def remove_recent(self, alias: str) -> None:
+        target = alias.lower()
+        updated = [a for a in self.recent_aliases if a.lower() != target]
+        if len(updated) != len(self.recent_aliases):
+            self.recent_aliases = updated
+            self.save()
 
     def is_new_session_armed(self, alias: str) -> bool:
         return bool(self.new_session_flags.get(alias, False))
