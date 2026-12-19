@@ -173,15 +173,13 @@ class SingleInstanceLock:
 
     def acquire(self) -> bool:
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
-        handle = open(self.lock_path, "a+", encoding="utf-8")
+        fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR)
+        handle = os.fdopen(fd, "r+b")
         try:
             handle.seek(0)
             if os.name == "nt":
                 import msvcrt
 
-                handle.write(" ")
-                handle.flush()
-                handle.seek(0)
                 msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
             else:
                 import fcntl
@@ -189,7 +187,7 @@ class SingleInstanceLock:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             handle.seek(0)
             handle.truncate()
-            handle.write(str(os.getpid()))
+            handle.write(f"{os.getpid()}\n".encode("ascii"))
             handle.flush()
             self._handle = handle
             return True

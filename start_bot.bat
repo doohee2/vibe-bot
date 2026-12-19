@@ -1,39 +1,39 @@
 @echo off
-chcp 65001 >nul
 setlocal
+chcp 65001 >nul
+set "PYTHONUTF8=1"
 cd /d "%~dp0"
 
 set "PYTHON_EXE=.venv\Scripts\python.exe"
 
 if not exist "%PYTHON_EXE%" (
-    echo [ERROR] 가상환경이 없습니다. 먼저 아래 명령을 실행하세요:
-    echo   python -m venv .venv
-    echo   .venv\Scripts\pip install -r requirements.txt
+    echo [ERROR] Virtual environment not found: %PYTHON_EXE%
+    echo         Run: python -m venv .venv ^&^& .venv\Scripts\pip install -r requirements.txt
     pause
     exit /b 1
 )
 
 if not exist ".env" (
-    echo [ERROR] .env 파일이 없습니다. .env.example을 .env로 복사하고 설정값을 입력하세요.
+    echo [ERROR] .env file not found. Copy .env.example to .env and fill in required values.
     pause
     exit /b 1
 )
 
 :loop
-echo [%date% %time%] vibe-bot 시작 중...
+echo [%date% %time%] Starting vibe-bot...
 "%PYTHON_EXE%" bot.py
 set "EXIT_CODE=%ERRORLEVEL%"
 
 if "%EXIT_CODE%"=="0" (
-    echo [%date% %time%] vibe-bot이 정상 종료되었습니다.
+    echo [%date% %time%] vibe-bot stopped normally.
     goto :eof
 )
 
 if "%EXIT_CODE%"=="2" (
-    echo [%date% %time%] vibe-bot이 이미 실행 중입니다. 중복 실행을 종료합니다.
+    echo [%date% %time%] Another vibe-bot instance is already running. Exiting.
     goto :eof
 )
 
-echo [%date% %time%] vibe-bot이 비정상 종료되었습니다 (exit=%EXIT_CODE%). 5초 후 재시작합니다...
+echo [%date% %time%] vibe-bot exited abnormally (exit=%EXIT_CODE%). Restarting in 5 seconds...
 timeout /t 5 /nobreak >nul
 goto :loop

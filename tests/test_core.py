@@ -24,6 +24,7 @@ from agy_runner import (
 from bot import (
     ActionTokenStore,
     ChatStateManager,
+    SingleInstanceLock,
     VibeBot,
     is_authorized_chat,
     make_callback_data,
@@ -282,6 +283,19 @@ class FormattingAndTokenTests(unittest.TestCase):
         long_msg = suggest_commit_message("a" * 100, max_len=60)
         self.assertLessEqual(len(long_msg), 60)
         self.assertTrue(long_msg.endswith("..."))
+
+    def test_single_instance_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_path = Path(tmp) / "vibe-bot.lock"
+            lock1 = SingleInstanceLock(lock_path)
+            lock2 = SingleInstanceLock(lock_path)
+            self.assertTrue(lock1.acquire())
+            try:
+                self.assertFalse(lock2.acquire())
+            finally:
+                lock1.release()
+            self.assertTrue(lock2.acquire())
+            lock2.release()
 
 
 class GitHelperTempRepoTests(unittest.TestCase):
