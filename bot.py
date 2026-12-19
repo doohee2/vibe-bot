@@ -788,11 +788,12 @@ class VibeBot:
             return
 
         logger.info(
-            "[AGY DONE] proj=%s rc=%s aborted=%s timeout=%s fallback=%s elapsed=%.1fs",
+            "[AGY DONE] proj=%s rc=%s aborted=%s timeout=%s perm_blocked=%s fallback=%s elapsed=%.1fs",
             entry.alias,
             result.returncode,
             result.aborted,
             result.timed_out,
+            result.permission_blocked,
             result.fallback_to_new,
             result.elapsed_sec,
         )
@@ -814,6 +815,13 @@ class VibeBot:
             status_line = (
                 f"[타임아웃] {entry.name} ({entry.alias}) — "
                 f"{self.config.default_timeout_sec}초 초과로 종료됨"
+            )
+        elif result.permission_blocked:
+            status_line = (
+                f"[권한 차단] {entry.name} ({entry.alias}) — {elapsed_label}\n"
+                "도구 권한 승인이 필요해 작업이 중단되었습니다.\n"
+                "Windows 10에서는 .env에 AGY_MODE=accept-edits "
+                "(터미널 명령까지 허용 시 AGY_SKIP_PERMISSIONS=true) 설정을 사용하세요."
             )
         elif result.returncode == 0:
             mode_note = " (이전 대화 없음 -> 새 대화로 자동 전환)" if result.fallback_to_new else ""
@@ -1258,13 +1266,16 @@ class VibeBot:
         self._running_stop_tokens[stop_token] = entry.alias
 
         conv_label = "이어가기(-c)" if use_continue else "새 대화(1회)"
+        mode_line = f"실행 모드: {self.config.effective_agy_mode_label()}"
+        if self.config.agy_skip_permissions:
+            mode_line += " / 권한 자동 승인(AGY_SKIP_PERMISSIONS=true)"
         running_msg = await self._send_message(
             context.bot,
             chat_id,
             (
                 f"[실행 중] {entry.name} ({entry.alias})\n"
                 f"대화 모드: {conv_label}\n"
-                f"실행 모드: {self.config.effective_agy_mode_label()}\n"
+                f"{mode_line}\n"
                 f"타임아웃: {self.config.default_timeout_sec}초"
             ),
             reply_markup=InlineKeyboardMarkup(
@@ -1299,13 +1310,15 @@ class VibeBot:
         restarted = os.getenv("VIBE_BOT_RESTARTED") == "1"
         if self.config.notify_lifecycle:
             title = "[vibe-bot 재시작 완료]" if restarted else "[vibe-bot 시작]"
-            text = (
-                f"{title}\n"
-                f"- AGY_MODE: {self.config.effective_agy_mode_label()}\n"
-                f"- 등록 프로젝트: {len(self.projects.list_projects())}개\n"
-                f"- RUN_IN_BACKGROUND: {'true' if self.config.run_in_background else 'false'}\n"
-                f"- AUTO_RELOAD: {'true' if self.config.auto_reload else 'false'}"
-            )
+            lines = [
+                title,
+                f"- AGY_MODE: {self.config.effective_agy_mode_label()}",
+                f"- AGY_SKIP_PERMISSIONS: {'true (권한 자동 승인)' if self.config.agy_skip_permissions else 'false'}",
+                f"- 등록 프로젝트: {len(self.projects.list_projects())}개",
+                f"- RUN_IN_BACKGROUND: {'true' if self.config.run_in_background else 'false'}",
+                f"- AUTO_RELOAD: {'true' if self.config.auto_reload else 'false'}",
+            ]
+            text = "\n".join(lines)
             try:
                 await self._send_message(app.bot, self.config.allowed_chat_id, text)
             except Exception:

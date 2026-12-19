@@ -86,6 +86,7 @@ class AppConfig:
     agy_model: str = ""
     agy_effort: str = ""
     agy_sandbox: bool = False
+    agy_skip_permissions: bool = False
     workspace_root: str = ""
     default_timeout_sec: int = 300
     progress_notify_sec: int = 60
@@ -125,6 +126,7 @@ class AppConfig:
             f"- AGY_MODEL: {self.agy_model or '(기본 모델)'}",
             f"- AGY_EFFORT: {self.agy_effort or '(기본값)'}",
             f"- AGY_SANDBOX: {'true' if self.agy_sandbox else 'false'}",
+            f"- AGY_SKIP_PERMISSIONS: {'true' if self.agy_skip_permissions else 'false'}",
             f"- WORKSPACE_ROOT: {self.workspace_root or '(미설정)'}",
             f"- DEFAULT_TIMEOUT_SEC: {self.default_timeout_sec}",
             f"- PROGRESS_NOTIFY_SEC: {self.progress_notify_sec}",
@@ -168,6 +170,7 @@ def _build_config_from_mapping(
     agy_model = (get_val("AGY_MODEL", "") or "").strip()
     agy_effort = (get_val("AGY_EFFORT", "") or "").strip()
     agy_sandbox = _parse_bool(get_val("AGY_SANDBOX", None), default=False)
+    agy_skip_permissions = _parse_bool(get_val("AGY_SKIP_PERMISSIONS", None), default=False)
     workspace_root = (get_val("WORKSPACE_ROOT", "") or "").strip()
     default_timeout_sec = _parse_int(
         get_val("DEFAULT_TIMEOUT_SEC", None),
@@ -206,6 +209,7 @@ def _build_config_from_mapping(
         agy_model=agy_model,
         agy_effort=agy_effort,
         agy_sandbox=agy_sandbox,
+        agy_skip_permissions=agy_skip_permissions,
         workspace_root=workspace_root,
         default_timeout_sec=default_timeout_sec,
         progress_notify_sec=progress_notify_sec,

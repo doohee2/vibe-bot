@@ -61,10 +61,11 @@ python -m venv .venv
 
 | 키 | 기본값 | 설명 |
 |---|---|---|
-| `AGY_MODE` | `auto` | `auto`, `accept-edits`, `plan`, `default`(빈 값이면 `--mode` 생략) |
+| `AGY_MODE` | `auto` | `auto`, `accept-edits`, `plan`, `default`(빈 값이면 `--mode` 생략). Windows 10에서는 `accept-edits` 권장 |
 | `AGY_MODEL` | (빈 값) | 미지정 시 `agy` 기본 모델 사용 |
 | `AGY_EFFORT` | (빈 값) | 예: `low`, `medium`, `high`, `xhigh`, `max` |
 | `AGY_SANDBOX` | `false` | `true`면 `--sandbox` 플래그 추가 |
+| `AGY_SKIP_PERMISSIONS` | `false` | `true`면 `--dangerously-skip-permissions` 추가(파일·터미널 명령 모두 무인 승인, 주의 필요) |
 | `DEFAULT_TIMEOUT_SEC` | `300` | `agy` 1회 실행 타임아웃(초) |
 | `PROGRESS_NOTIFY_SEC` | `60` | 경과 알림 주기(초, `0`이면 비활성화) |
 | `WORKSPACE_ROOT` | (경로) | `[폴더 스캔]`이 탐색할 상위 폴더 |

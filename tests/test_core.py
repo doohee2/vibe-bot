@@ -19,6 +19,7 @@ from agy_runner import (
     build_agy_args,
     build_new_session_prompt,
     is_no_previous_conversation_error,
+    is_permission_blocked_result,
     strip_ansi,
 )
 from bot import (
@@ -164,6 +165,7 @@ class AgyRunnerLogicTests(unittest.TestCase):
                 agy_model="gemini-pro",
                 agy_effort="high",
                 agy_sandbox=True,
+                agy_skip_permissions=True,
             )
             self.assertEqual(
                 build_agy_args(cfg_default, "hello", continue_session=False),
@@ -174,10 +176,22 @@ class AgyRunnerLogicTests(unittest.TestCase):
                     "--effort",
                     "high",
                     "--sandbox",
+                    "--dangerously-skip-permissions",
                     "-p",
                     "hello",
                 ],
             )
+
+    def test_permission_blocked_detection(self) -> None:
+        win10_stderr = (
+            "warning: --mode auto is not available: sandboxing on Windows requires Windows 11 24H2 "
+            "or later; continuing in the default mode.\n"
+            'jetski: no output produced — a tool required the "write_file" permission that cannot '
+            "be granted in print mode."
+        )
+        self.assertTrue(is_permission_blocked_result(0, "", win10_stderr))
+        self.assertFalse(is_permission_blocked_result(0, "수정 완료했습니다.", ""))
+        self.assertFalse(is_permission_blocked_result(0, "", ""))
 
     def test_build_new_session_prompt_checks_existing_docs_only(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -341,6 +355,7 @@ class LifecycleLoggingAndReloadTests(unittest.TestCase):
                         "AUTO_RELOAD=false",
                         "AUTO_RELOAD_INTERVAL_SEC=7",
                         "NOTIFY_LIFECYCLE=true",
+                        "AGY_SKIP_PERMISSIONS=true",
                     ]
                 ),
                 encoding="utf-8",
@@ -350,11 +365,13 @@ class LifecycleLoggingAndReloadTests(unittest.TestCase):
             self.assertFalse(cfg.auto_reload)
             self.assertEqual(cfg.auto_reload_interval_sec, 7)
             self.assertTrue(cfg.notify_lifecycle)
+            self.assertTrue(cfg.agy_skip_permissions)
             self.assertNotIn("AUTO_RELOAD_INTERVAL_SEC", os.environ)
             summary = cfg.safe_summary()
             self.assertIn("RUN_IN_BACKGROUND: true", summary)
             self.assertIn("AUTO_RELOAD: false", summary)
             self.assertIn("NOTIFY_LIFECYCLE: true", summary)
+            self.assertIn("AGY_SKIP_PERMISSIONS: true", summary)
             self.assertNotIn("999:TEST", summary)
 
     def test_file_reload_watcher_detects_and_validates_changes(self) -> None:

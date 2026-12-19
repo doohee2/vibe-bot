@@ -60,10 +60,30 @@ def build_agy_args(config: AppConfig, prompt: str, *, continue_session: bool) ->
         args.extend(["--effort", config.agy_effort])
     if config.agy_sandbox:
         args.append("--sandbox")
+    if config.agy_skip_permissions:
+        args.append("--dangerously-skip-permissions")
     if continue_session:
         args.append("-c")
     args.extend(["-p", prompt])
     return args
+
+
+def is_permission_blocked_result(returncode: int | None, stdout: str, stderr: str) -> bool:
+    """Return True when headless print mode stopped due to a missing tool permission."""
+    low_err = (stderr or "").lower()
+    if not low_err:
+        return False
+    if "no output produced" in low_err and "permission" in low_err:
+        return True
+    if "required the" in low_err and "permission" in low_err:
+        return True
+    if "cannot be granted in print mode" in low_err:
+        return True
+    if not (stdout or "").strip() and "permission" in low_err and (
+        "denied" in low_err or "blocked" in low_err or "required" in low_err
+    ):
+        return True
+    return False
 
 
 def is_no_previous_conversation_error(returncode: int, stdout: str, stderr: str) -> bool:
@@ -111,6 +131,7 @@ class AgyResult:
     used_continue: bool
     fallback_to_new: bool
     elapsed_sec: float
+    permission_blocked: bool = False
 
 
 class _ActiveProcess:
@@ -324,6 +345,11 @@ class AgyRunner:
                         )
                     )
 
+                permission_blocked = (
+                    not timed_out
+                    and not aborted
+                    and is_permission_blocked_result(rc, stdout_text, stderr_text)
+                )
                 return AgyResult(
                     output=stdout_text,
                     stderr=stderr_text,
@@ -333,6 +359,7 @@ class AgyRunner:
                     used_continue=use_continue and not fallback_to_new,
                     fallback_to_new=fallback_to_new,
                     elapsed_sec=time.monotonic() - start_time,
+                    permission_blocked=permission_blocked,
                 )
             finally:
                 self._abort_requested.discard(stop_token)
