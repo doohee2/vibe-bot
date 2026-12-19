@@ -114,8 +114,12 @@ python -m venv .venv
 - `/title <ID> <별칭>` (`/desc` 호환): 등록된 프로젝트 별칭(30자 이내) 설정·수정 (`-` 입력 시 삭제). 프로젝트 상세의 `[별칭 설정]` 버튼이나 `[폴더 스캔]` 등록 직후 `[별칭 입력]` 버튼으로도 설정 가능
 - `/del <ID>`: `projects.json`에서만 제거(실제 로컬 폴더는 삭제하지 않음)
 - `/reload`: 봇 재시작 없이 `projects.json` 다시 읽기
-- `/config`: 토큰을 제외한 현재 적용 설정 조회
-- `/cancel`: 커밋 메시지 또는 프로젝트 별칭 입력 대기 상태 취소
+- `/config`: 토큰을 제외한 현재 적용 설정 조회 + 실행 중 임시 변경 버튼(`[모드 변경]`, `[추론 강도]`, `[타임아웃]`, `[모델 변경]`, `[권한 자동승인]`, `[샌드박스]`, `[자동재시작]`, `[알림]`, `[.env 기본값 복원]`)
+- `/set <항목> <값>`: `.env` 파일 수정 없이 메모리상 런타임 설정 임시 변경 (재시작 시 `.env` 원본 값으로 자동 복원)
+  - 지원 항목(별칭): `AGY_MODE`(`mode`), `AGY_MODEL`(`model`), `AGY_EFFORT`(`effort`), `AGY_SANDBOX`(`sandbox`), `AGY_SKIP_PERMISSIONS`(`skip`), `DEFAULT_TIMEOUT_SEC`(`timeout`), `PROGRESS_NOTIFY_SEC`(`progress`), `AUTO_RELOAD`(`reload`), `NOTIFY_LIFECYCLE`(`notify`)
+  - `/set reset [항목]`: 특정 항목 또는 전체 임시 변경 값을 `.env` 원본 값으로 복원
+  - `AGY_SKIP_PERMISSIONS`를 `true`로 켤 때는 보안상 2단계 확인 버튼을 거칩니다.
+- `/cancel`: 커밋 메시지, 프로젝트 별칭, 또는 모델명 입력 대기 상태 취소
 - `/restart`: 실행 중인 작업이 없을 때 봇 안전 재시작(텔레그램 알림 포함)
 - **프로젝트 배너 및 별칭 표시 규칙:**
   - 별칭이 설정된 프로젝트는 목록·버튼에서 **`별칭 (폴더명)`** 순서로 표시하고, 미설정 시 **`폴더명`**으로 표시합니다.

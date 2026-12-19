@@ -7,7 +7,7 @@ import hashlib
 import json
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Iterable
 
@@ -15,9 +15,54 @@ from dotenv import dotenv_values, load_dotenv
 
 ALIAS_RE = re.compile(r"^[A-Za-z0-9_-]{1,24}$")
 ALLOWED_AGY_MODES = {"auto", "accept-edits", "plan", "default", ""}
+ALLOWED_AGY_EFFORTS = {"", "none", "low", "medium", "high", "xhigh", "max"}
 MAX_ALIAS_LEN = 24
 RECENT_PROJECTS_LIMIT = 3
 MAX_STORED_RECENT_ALIASES = 10
+
+RUNTIME_SETTING_SPECS: list[tuple[str, str]] = [
+    ("agy_mode", "AGY_MODE"),
+    ("agy_model", "AGY_MODEL"),
+    ("agy_effort", "AGY_EFFORT"),
+    ("agy_sandbox", "AGY_SANDBOX"),
+    ("agy_skip_permissions", "AGY_SKIP_PERMISSIONS"),
+    ("default_timeout_sec", "DEFAULT_TIMEOUT_SEC"),
+    ("progress_notify_sec", "PROGRESS_NOTIFY_SEC"),
+    ("auto_reload", "AUTO_RELOAD"),
+    ("notify_lifecycle", "NOTIFY_LIFECYCLE"),
+]
+
+RUNTIME_SETTING_ALIASES: dict[str, tuple[str, str]] = {
+    "agy_mode": ("agy_mode", "AGY_MODE"),
+    "mode": ("agy_mode", "AGY_MODE"),
+    "agy_model": ("agy_model", "AGY_MODEL"),
+    "model": ("agy_model", "AGY_MODEL"),
+    "agy_effort": ("agy_effort", "AGY_EFFORT"),
+    "effort": ("agy_effort", "AGY_EFFORT"),
+    "agy_sandbox": ("agy_sandbox", "AGY_SANDBOX"),
+    "sandbox": ("agy_sandbox", "AGY_SANDBOX"),
+    "agy_skip_permissions": ("agy_skip_permissions", "AGY_SKIP_PERMISSIONS"),
+    "skip_permissions": ("agy_skip_permissions", "AGY_SKIP_PERMISSIONS"),
+    "skip": ("agy_skip_permissions", "AGY_SKIP_PERMISSIONS"),
+    "default_timeout_sec": ("default_timeout_sec", "DEFAULT_TIMEOUT_SEC"),
+    "timeout": ("default_timeout_sec", "DEFAULT_TIMEOUT_SEC"),
+    "progress_notify_sec": ("progress_notify_sec", "PROGRESS_NOTIFY_SEC"),
+    "progress": ("progress_notify_sec", "PROGRESS_NOTIFY_SEC"),
+    "auto_reload": ("auto_reload", "AUTO_RELOAD"),
+    "reload": ("auto_reload", "AUTO_RELOAD"),
+    "notify_lifecycle": ("notify_lifecycle", "NOTIFY_LIFECYCLE"),
+    "notify": ("notify_lifecycle", "NOTIFY_LIFECYCLE"),
+}
+
+READ_ONLY_SETTINGS: set[str] = {
+    "TELEGRAM_BOT_TOKEN",
+    "TELEGRAM_ALLOWED_CHAT_ID",
+    "AGY_PATH",
+    "LOG_DIR",
+    "RUN_IN_BACKGROUND",
+    "WORKSPACE_ROOT",
+    "AUTO_RELOAD_INTERVAL_SEC",
+}
 
 
 class ProjectBusyError(RuntimeError):
@@ -244,6 +289,181 @@ def validate_env_file(base_dir: Path, env_path: Path) -> AppConfig:
         resolved_base,
         lambda key, default=None: merged.get(key, default),
     )
+
+
+def _parse_strict_bool(raw: str, name: str) -> bool:
+    low = (raw or "").strip().lower()
+    if low in {"1", "true", "yes", "on", "y"}:
+        return True
+    if low in {"0", "false", "no", "off", "n"}:
+        return False
+    raise ValueError(f"{name} 값은 true 또는 false 여야 합니다: {raw!r}")
+
+
+def resolve_runtime_setting_key(raw_key: str) -> tuple[str, str]:
+    """Map env var name or short alias to (AppConfig field_name, ENV_KEY)."""
+    cleaned = (raw_key or "").strip()
+    if not cleaned:
+        raise ValueError("변경할 설정 항목을 입력하세요.")
+    upper = cleaned.upper()
+    if upper in READ_ONLY_SETTINGS:
+        raise ValueError(
+            f"{upper} 항목은 보안/기동 구조상 실행 중 변경할 수 없습니다. .env 수정 후 재시작하세요."
+        )
+    spec = RUNTIME_SETTING_ALIASES.get(cleaned.lower())
+    if spec is None:
+        supported = "mode, model, effort, sandbox, skip, timeout, progress, reload, notify"
+        raise ValueError(
+            f"지원하지 않는 설정 항목입니다: {raw_key}\n사용 가능 항목: {supported}"
+        )
+    return spec
+
+
+def parse_runtime_setting_value(field_name: str, raw_value: str) -> object:
+    """Validate and convert a runtime override value for the given AppConfig field."""
+    cleaned = (raw_value or "").strip()
+    if field_name == "agy_mode":
+        val = "default" if cleaned == "-" else cleaned.lower()
+        if val not in ALLOWED_AGY_MODES:
+            allowed_str = ", ".join(sorted(m for m in ALLOWED_AGY_MODES if m))
+            raise ValueError(f"AGY_MODE 값이 올바르지 않습니다: {cleaned!r} (허용: {allowed_str})")
+        return val
+    if field_name == "agy_model":
+        if cleaned == "-":
+            return ""
+        if not cleaned or any(ch.isspace() for ch in cleaned) or len(cleaned) > 100:
+            raise ValueError("모델명은 공백 없이 100자 이내여야 합니다. (기본 모델 복원: -)")
+        return cleaned
+    if field_name == "agy_effort":
+        val = "" if cleaned == "-" else cleaned.lower()
+        if val not in ALLOWED_AGY_EFFORTS:
+            allowed_str = ", ".join(sorted(e for e in ALLOWED_AGY_EFFORTS if e))
+            raise ValueError(
+                f"AGY_EFFORT 값이 올바르지 않습니다: {cleaned!r} (허용: {allowed_str} 또는 -)"
+            )
+        return val
+    if field_name in {"agy_sandbox", "agy_skip_permissions", "auto_reload", "notify_lifecycle"}:
+        return _parse_strict_bool(cleaned, field_name.upper())
+    if field_name == "default_timeout_sec":
+        return _parse_int(cleaned, 300, min_value=10, name="DEFAULT_TIMEOUT_SEC")
+    if field_name == "progress_notify_sec":
+        return _parse_int(cleaned, 60, min_value=0, name="PROGRESS_NOTIFY_SEC")
+    raise ValueError(f"알 수 없는 설정 필드입니다: {field_name}")
+
+
+def format_setting_value(field_name: str, value: object) -> str:
+    if field_name == "agy_mode":
+        s = str(value or "")
+        return "default (--mode 생략)" if (not s or s == "default") else s
+    if field_name == "agy_model":
+        return str(value) if value else "(기본 모델)"
+    if field_name == "agy_effort":
+        return str(value) if value else "(기본값)"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
+def parse_set_command_args(raw_text: str) -> tuple[str, str | None]:
+    """Parse '/set <key> <value>', '/set reset', or '/set reset <key>'."""
+    text = (raw_text or "").strip()
+    if text.startswith("/set"):
+        parts = text.split(None, 1)
+        if len(parts) < 2:
+            raise ValueError("사용법: /set <항목> <값> 또는 /set reset [항목]")
+        text = parts[1].strip()
+
+    tokens = text.split(None, 1)
+    first = tokens[0].strip()
+    if first.lower() == "reset":
+        if len(tokens) == 1:
+            return "reset", None
+        return "reset", tokens[1].strip()
+    if len(tokens) < 2:
+        raise ValueError("사용법: /set <항목> <값> 또는 /set reset [항목]")
+    return first, tokens[1].strip()
+
+
+class RuntimeConfigManager:
+    """In-memory runtime overrides on top of base .env config (never writes .env)."""
+
+    def __init__(self, base_config: AppConfig) -> None:
+        self.base_config = base_config
+        self._current: AppConfig = base_config
+
+    @property
+    def current(self) -> AppConfig:
+        return self._current
+
+    def get_overrides(self) -> dict[str, tuple[object, object]]:
+        overrides: dict[str, tuple[object, object]] = {}
+        for field_name, env_key in RUNTIME_SETTING_SPECS:
+            cur_val = getattr(self._current, field_name)
+            base_val = getattr(self.base_config, field_name)
+            if cur_val != base_val:
+                overrides[env_key] = (cur_val, base_val)
+        return overrides
+
+    def set_value(self, raw_key: str, raw_value: str) -> tuple[str, object, object]:
+        field_name, env_key = resolve_runtime_setting_key(raw_key)
+        parsed = parse_runtime_setting_value(field_name, raw_value)
+        old_val = getattr(self._current, field_name)
+        self._current = replace(self._current, **{field_name: parsed})
+        return env_key, old_val, parsed
+
+    def reset(self, raw_key: str | None = None) -> list[str]:
+        changed: list[str] = []
+        if raw_key is not None and raw_key.strip():
+            field_name, env_key = resolve_runtime_setting_key(raw_key)
+            base_val = getattr(self.base_config, field_name)
+            if getattr(self._current, field_name) != base_val:
+                changed.append(env_key)
+            self._current = replace(self._current, **{field_name: base_val})
+            return changed
+
+        updates: dict[str, object] = {}
+        for field_name, env_key in RUNTIME_SETTING_SPECS:
+            base_val = getattr(self.base_config, field_name)
+            if getattr(self._current, field_name) != base_val:
+                changed.append(env_key)
+                updates[field_name] = base_val
+        if updates:
+            self._current = replace(self._current, **updates)
+        return changed
+
+    def safe_summary(self) -> str:
+        """Format active settings highlighting temporary in-memory overrides."""
+        cur = self._current
+        base = self.base_config
+
+        def _line(env_key: str, field_name: str) -> str:
+            cur_str = format_setting_value(field_name, getattr(cur, field_name))
+            if getattr(cur, field_name) != getattr(base, field_name):
+                base_str = format_setting_value(field_name, getattr(base, field_name))
+                return f"- {env_key}: {cur_str} (임시 변경 / .env: {base_str})"
+            return f"- {env_key}: {cur_str}"
+
+        lines = [
+            "[현재 적용 설정]",
+            f"- AGY_PATH: {cur.agy_path}",
+            _line("AGY_MODE", "agy_mode"),
+            _line("AGY_MODEL", "agy_model"),
+            _line("AGY_EFFORT", "agy_effort"),
+            _line("AGY_SANDBOX", "agy_sandbox"),
+            _line("AGY_SKIP_PERMISSIONS", "agy_skip_permissions"),
+            f"- WORKSPACE_ROOT: {cur.workspace_root or '(미설정)'}",
+            _line("DEFAULT_TIMEOUT_SEC", "default_timeout_sec"),
+            _line("PROGRESS_NOTIFY_SEC", "progress_notify_sec"),
+            f"- LOG_DIR: {cur.log_dir}",
+            f"- RUN_IN_BACKGROUND: {'true' if cur.run_in_background else 'false'}",
+            _line("AUTO_RELOAD", "auto_reload"),
+            f"- AUTO_RELOAD_INTERVAL_SEC: {cur.auto_reload_interval_sec}",
+            _line("NOTIFY_LIFECYCLE", "notify_lifecycle"),
+            "",
+            "실행 중 /set 명령이나 아래 버튼으로 임시 변경할 수 있으며, "
+            "재시작 시 .env 원본 값으로 자동 복원됩니다.",
+        ]
+        return "\n".join(lines)
 
 
 @dataclass(frozen=True)

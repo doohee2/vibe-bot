@@ -49,11 +49,13 @@ from config import (
     ProjectEntry,
     ProjectLockManager,
     ProjectStore,
+    RuntimeConfigManager,
     StateStore,
     clean_title,
     normalize_alias,
     parse_add_command_args,
     parse_add_command_with_title,
+    parse_set_command_args,
     parse_title_command_args,
     resolve_existing_dir,
     sort_projects_for_display,
@@ -780,6 +782,107 @@ class GitHelperTempRepoTests(unittest.TestCase):
             self.assertIn("vibe-bot-revert-", rev.message)
             self.assertFalse((repo / "new_file.txt").exists())
             self.assertEqual((repo / "app.py").read_text(encoding="utf-8"), "print('v1')\n")
+
+
+class RuntimeConfigTests(unittest.TestCase):
+    def test_parse_set_command_args(self) -> None:
+        self.assertEqual(parse_set_command_args("/set mode plan"), ("mode", "plan"))
+        self.assertEqual(parse_set_command_args("/set@vibe timeout 600"), ("timeout", "600"))
+        self.assertEqual(parse_set_command_args("/set reset"), ("reset", None))
+        self.assertEqual(parse_set_command_args("/set reset mode"), ("reset", "mode"))
+        with self.assertRaises(ValueError):
+            parse_set_command_args("/set")
+        with self.assertRaises(ValueError):
+            parse_set_command_args("/set mode")
+
+    def test_runtime_overrides_reset_and_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = _make_config(
+                Path(tmp),
+                agy_mode="accept-edits",
+                agy_effort="",
+                agy_model="",
+                default_timeout_sec=300,
+                agy_sandbox=False,
+                agy_skip_permissions=False,
+                auto_reload=True,
+                notify_lifecycle=True,
+            )
+            mgr = RuntimeConfigManager(base)
+            self.assertEqual(mgr.get_overrides(), {})
+
+            key, old, new = mgr.set_value("mode", "plan")
+            self.assertEqual((key, old, new), ("AGY_MODE", "accept-edits", "plan"))
+            mgr.set_value("effort", "high")
+            mgr.set_value("timeout", "600")
+            mgr.set_value("model", "gemini-pro")
+            mgr.set_value("skip", "true")
+            mgr.set_value("sandbox", "true")
+            mgr.set_value("reload", "false")
+            mgr.set_value("notify", "false")
+
+            self.assertEqual(mgr.current.agy_mode, "plan")
+            self.assertEqual(mgr.current.agy_effort, "high")
+            self.assertEqual(mgr.current.default_timeout_sec, 600)
+            self.assertEqual(mgr.current.agy_model, "gemini-pro")
+            self.assertTrue(mgr.current.agy_skip_permissions)
+            self.assertTrue(mgr.current.agy_sandbox)
+            self.assertFalse(mgr.current.auto_reload)
+            self.assertFalse(mgr.current.notify_lifecycle)
+            # Base config untouched (restart returns to .env values)
+            self.assertEqual(base.agy_mode, "accept-edits")
+            self.assertEqual(base.default_timeout_sec, 300)
+
+            summary = mgr.safe_summary()
+            self.assertNotIn("SECRET_TOKEN_VALUE", summary)
+            self.assertIn("임시 변경 / .env:", summary)
+            self.assertIn("plan (임시 변경 / .env: accept-edits)", summary)
+
+            changed = mgr.reset("mode")
+            self.assertEqual(changed, ["AGY_MODE"])
+            self.assertEqual(mgr.current.agy_mode, "accept-edits")
+            self.assertEqual(mgr.current.agy_effort, "high")
+
+            changed_all = mgr.reset()
+            self.assertIn("AGY_EFFORT", changed_all)
+            self.assertIn("AGY_SKIP_PERMISSIONS", changed_all)
+            self.assertEqual(mgr.get_overrides(), {})
+
+    def test_runtime_config_rejects_readonly_and_invalid_values(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = RuntimeConfigManager(_make_config(Path(tmp)))
+            for ro_key in ("TELEGRAM_BOT_TOKEN", "AGY_PATH", "RUN_IN_BACKGROUND"):
+                with self.assertRaises(ValueError):
+                    mgr.set_value(ro_key, "foo")
+            with self.assertRaises(ValueError):
+                mgr.set_value("mode", "invalid")
+            with self.assertRaises(ValueError):
+                mgr.set_value("timeout", "5")
+            with self.assertRaises(ValueError):
+                mgr.set_value("sandbox", "maybe")
+
+    def test_config_keyboards_callback_data_within_64_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vb = VibeBot(_make_config(Path(tmp)))
+            keyboards = [
+                vb._build_config_keyboard(),
+                vb._build_mode_keyboard(),
+                vb._build_effort_keyboard(),
+                vb._build_timeout_keyboard(),
+                vb._build_model_keyboard(),
+            ]
+            for kb in keyboards:
+                for row in kb.inline_keyboard:
+                    for btn in row:
+                        self.assertIsNotNone(btn.callback_data)
+                        self.assertLessEqual(len(btn.callback_data.encode("utf-8")), 64)
+
+    def test_chat_state_awaiting_model_name(self) -> None:
+        sm = ChatStateManager()
+        sm.set_awaiting_model()
+        self.assertEqual(sm.get(), (ChatStateManager.AWAITING_MODEL_NAME, None))
+        sm.clear()
+        self.assertEqual(sm.get(), (ChatStateManager.IDLE, None))
 
 
 if __name__ == "__main__":

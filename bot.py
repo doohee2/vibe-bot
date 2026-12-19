@@ -36,10 +36,15 @@ from config import (
     ProjectEntry,
     ProjectLockManager,
     ProjectStore,
+    RuntimeConfigManager,
     StateStore,
+    format_setting_value,
     load_config,
     parse_add_command_with_title,
+    parse_runtime_setting_value,
+    parse_set_command_args,
     parse_title_command_args,
+    resolve_runtime_setting_key,
     sort_projects_for_display,
     split_projects_for_display,
     validate_env_file,
@@ -410,11 +415,12 @@ def format_project_banner_html(entry: ProjectEntry) -> str:
 
 
 class ChatStateManager:
-    """Tracks chat input state: IDLE, AWAITING_COMMIT_MSG, or AWAITING_PROJECT_TITLE."""
+    """Tracks chat input state: IDLE, AWAITING_COMMIT_MSG, AWAITING_PROJECT_TITLE, or AWAITING_MODEL_NAME."""
 
     IDLE = "IDLE"
     AWAITING_COMMIT_MSG = "AWAITING_COMMIT_MSG"
     AWAITING_PROJECT_TITLE = "AWAITING_PROJECT_TITLE"
+    AWAITING_MODEL_NAME = "AWAITING_MODEL_NAME"
 
     def __init__(self) -> None:
         self._state: str = self.IDLE
@@ -430,6 +436,10 @@ class ChatStateManager:
     def set_awaiting_title(self, alias: str) -> None:
         self._state = self.AWAITING_PROJECT_TITLE
         self._target_alias = alias
+
+    def set_awaiting_model(self) -> None:
+        self._state = self.AWAITING_MODEL_NAME
+        self._target_alias = None
 
     def clear(self) -> None:
         self._state = self.IDLE
@@ -495,6 +505,7 @@ class SingleInstanceLock:
 class VibeBot:
     def __init__(self, config: AppConfig) -> None:
         self.config = config
+        self.runtime_config = RuntimeConfigManager(config)
         self.lock_manager = ProjectLockManager()
         self.projects = ProjectStore(config.projects_file)
         self.state = StateStore(config.state_file)
@@ -508,6 +519,133 @@ class VibeBot:
         self.shutdown_reason: str = "정상 종료 (Ctrl+C 또는 종료 신호)"
         self._monitor_task: asyncio.Task[None] | None = None
         self._reload_watcher = FileReloadWatcher(config.base_dir)
+
+    def _sync_runtime_config(self) -> None:
+        self.config = self.runtime_config.current
+        self.agy.config = self.config
+
+    def _build_config_keyboard(self) -> InlineKeyboardMarkup:
+        cur = self.config
+        skip_label = "권한 자동승인: ON" if cur.agy_skip_permissions else "권한 자동승인: OFF"
+        sandbox_label = "샌드박스: ON" if cur.agy_sandbox else "샌드박스: OFF"
+        reload_label = "자동재시작: ON" if cur.auto_reload else "자동재시작: OFF"
+        notify_label = "알림: ON" if cur.notify_lifecycle else "알림: OFF"
+        return InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("모드 변경", callback_data=make_callback_data("cfg:menu", "mode")),
+                    InlineKeyboardButton("추론 강도", callback_data=make_callback_data("cfg:menu", "effort")),
+                ],
+                [
+                    InlineKeyboardButton("타임아웃", callback_data=make_callback_data("cfg:menu", "timeout")),
+                    InlineKeyboardButton("모델 변경", callback_data=make_callback_data("cfg:menu", "model")),
+                ],
+                [
+                    InlineKeyboardButton(skip_label, callback_data=make_callback_data("cfg:toggle", "skip")),
+                    InlineKeyboardButton(sandbox_label, callback_data=make_callback_data("cfg:toggle", "sandbox")),
+                ],
+                [
+                    InlineKeyboardButton(reload_label, callback_data=make_callback_data("cfg:toggle", "reload")),
+                    InlineKeyboardButton(notify_label, callback_data=make_callback_data("cfg:toggle", "notify")),
+                ],
+                [
+                    InlineKeyboardButton(".env 기본값 복원", callback_data=make_callback_data("cfg:reset", "all")),
+                    InlineKeyboardButton("프로젝트 목록", callback_data=make_callback_data("menu", "list")),
+                ],
+            ]
+        )
+
+    @staticmethod
+    def _build_mode_keyboard() -> InlineKeyboardMarkup:
+        return InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("accept-edits", callback_data=make_callback_data("cfg:set:mode", "accept-edits")),
+                    InlineKeyboardButton("auto", callback_data=make_callback_data("cfg:set:mode", "auto")),
+                ],
+                [
+                    InlineKeyboardButton("plan", callback_data=make_callback_data("cfg:set:mode", "plan")),
+                    InlineKeyboardButton("default", callback_data=make_callback_data("cfg:set:mode", "default")),
+                ],
+                [InlineKeyboardButton("설정으로 돌아가기", callback_data=make_callback_data("menu", "cfg"))],
+            ]
+        )
+
+    @staticmethod
+    def _build_effort_keyboard() -> InlineKeyboardMarkup:
+        return InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("기본값(-)", callback_data=make_callback_data("cfg:set:effort", "-")),
+                    InlineKeyboardButton("low", callback_data=make_callback_data("cfg:set:effort", "low")),
+                    InlineKeyboardButton("medium", callback_data=make_callback_data("cfg:set:effort", "medium")),
+                ],
+                [
+                    InlineKeyboardButton("high", callback_data=make_callback_data("cfg:set:effort", "high")),
+                    InlineKeyboardButton("xhigh", callback_data=make_callback_data("cfg:set:effort", "xhigh")),
+                    InlineKeyboardButton("max", callback_data=make_callback_data("cfg:set:effort", "max")),
+                ],
+                [InlineKeyboardButton("설정으로 돌아가기", callback_data=make_callback_data("menu", "cfg"))],
+            ]
+        )
+
+    @staticmethod
+    def _build_timeout_keyboard() -> InlineKeyboardMarkup:
+        return InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("180초", callback_data=make_callback_data("cfg:set:timeout", "180")),
+                    InlineKeyboardButton("300초", callback_data=make_callback_data("cfg:set:timeout", "300")),
+                ],
+                [
+                    InlineKeyboardButton("600초", callback_data=make_callback_data("cfg:set:timeout", "600")),
+                    InlineKeyboardButton("900초", callback_data=make_callback_data("cfg:set:timeout", "900")),
+                ],
+                [InlineKeyboardButton("설정으로 돌아가기", callback_data=make_callback_data("menu", "cfg"))],
+            ]
+        )
+
+    @staticmethod
+    def _build_model_keyboard() -> InlineKeyboardMarkup:
+        return InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("기본 모델로 복원", callback_data=make_callback_data("cfg:set:model", "-")),
+                    InlineKeyboardButton("모델명 직접 입력", callback_data=make_callback_data("cfg:input", "model")),
+                ],
+                [InlineKeyboardButton("설정으로 돌아가기", callback_data=make_callback_data("menu", "cfg"))],
+            ]
+        )
+
+    async def _send_config_menu(self, context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> None:
+        await self._send_message(
+            context.bot,
+            chat_id,
+            format_rich_text_to_html(self.runtime_config.safe_summary()),
+            reply_markup=self._build_config_keyboard(),
+            is_html=True,
+        )
+
+    async def _send_skip_permissions_confirmation(
+        self, context: ContextTypes.DEFAULT_TYPE, chat_id: int
+    ) -> None:
+        token = self.tokens.create({"kind": "confirm_skip_perm"})
+        text = (
+            f"{bold_html('[권한 자동 승인 ON 확인]')}\n"
+            "AGY_SKIP_PERMISSIONS를 임시로 true로 전환합니다.\n"
+            "파일 편집과 터미널 명령 모두 사용자 확인 없이 실행되므로 주의가 필요합니다.\n"
+            "(재시작 시 .env 원본 값으로 복원됩니다.)\n\n"
+            "5분 내에 확인을 눌러 적용하세요."
+        )
+        markup = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("확인", callback_data=make_callback_data("cfm:ok", token)),
+                    InlineKeyboardButton("취소", callback_data=make_callback_data("cfm:no", token)),
+                ]
+            ]
+        )
+        await self._send_message(context.bot, chat_id, text, reply_markup=markup, is_html=True)
 
     def _is_allowed_update(self, update: Update) -> bool:
         chat = update.effective_chat
@@ -1532,12 +1670,93 @@ class VibeBot:
             return
         chat_id = update.effective_chat.id  # type: ignore[union-attr]
         logger.info("[TG IN] CMD chat=%s | /config", chat_id)
+        await self._send_config_menu(context, chat_id)
+
+    async def cmd_set(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_allowed_update(update):
+            return
+        chat_id = update.effective_chat.id  # type: ignore[union-attr]
+        raw_text = update.effective_message.text if update.effective_message else "/set"
+        logger.info("[TG IN] CMD chat=%s | %s", chat_id, format_log_preview(raw_text))
+
+        if not context.args:
+            help_text = (
+                f"{bold_html('[임시 설정 변경 사용법]')}\n"
+                "- /set mode accept-edits (accept-edits | auto | plan | default)\n"
+                "- /set effort high (low | medium | high | xhigh | max | -)\n"
+                "- /set model <모델명> (기본 모델 복원: -)\n"
+                "- /set timeout 600 (10 이상 정수 초)\n"
+                "- /set progress 60 (0 이상 정수 초)\n"
+                "- /set sandbox true|false\n"
+                "- /set skip true|false (권한 자동 승인)\n"
+                "- /set reload true|false (AUTO_RELOAD)\n"
+                "- /set notify true|false (NOTIFY_LIFECYCLE)\n"
+                "- /set reset [항목] (.env 원본 값으로 복원)\n\n"
+                ".env 파일은 수정되지 않으며 재시작 시 원본 값으로 돌아갑니다."
+            )
+            await self._send_message(
+                context.bot,
+                chat_id,
+                help_text,
+                reply_markup=self._build_config_keyboard(),
+                is_html=True,
+            )
+            return
+
+        try:
+            key, val = parse_set_command_args(raw_text)
+        except ValueError as exc:
+            await self._send_message(context.bot, chat_id, str(exc))
+            return
+
+        if key == "reset":
+            try:
+                changed = self.runtime_config.reset(val)
+            except ValueError as exc:
+                await self._send_message(context.bot, chat_id, str(exc))
+                return
+            self._sync_runtime_config()
+            logger.info("[CONFIG RESET] target=%s changed=%s", val or "all", changed)
+            notice = (
+                f"임시 설정을 .env 원본 값으로 복원했습니다: {', '.join(changed)}"
+                if changed
+                else "이미 .env 원본 값과 동일합니다."
+            )
+            await self._send_message(context.bot, chat_id, notice)
+            await self._send_config_menu(context, chat_id)
+            return
+
+        assert val is not None
+        try:
+            field_name, env_key = resolve_runtime_setting_key(key)
+            parsed = parse_runtime_setting_value(field_name, val)
+        except ValueError as exc:
+            await self._send_message(context.bot, chat_id, str(exc))
+            return
+
+        if (
+            field_name == "agy_skip_permissions"
+            and parsed is True
+            and not self.config.agy_skip_permissions
+        ):
+            await self._send_skip_permissions_confirmation(context, chat_id)
+            return
+
+        env_key, old_val, new_val = self.runtime_config.set_value(key, val)
+        self._sync_runtime_config()
+        logger.info("[CONFIG SET] key=%s old=%r new=%r", env_key, old_val, new_val)
         await self._send_message(
             context.bot,
             chat_id,
-            format_rich_text_to_html(self.config.safe_summary()),
+            (
+                f"{bold_html('[임시 설정 변경]')} {escape_html(env_key)}: "
+                f"{escape_html(format_setting_value(field_name, old_val))} → "
+                f"{bold_html(format_setting_value(field_name, new_val))}\n"
+                "(재시작 시 .env 원본 값으로 복원됩니다.)"
+            ),
             is_html=True,
         )
+        await self._send_config_menu(context, chat_id)
 
     async def cmd_cancel(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_allowed_update(update):
@@ -1558,6 +1777,13 @@ class VibeBot:
                 context.bot,
                 chat_id,
                 "프로젝트 별칭 입력 대기를 취소했습니다. 일반 명령 모드로 복귀했습니다.",
+            )
+        elif state == ChatStateManager.AWAITING_MODEL_NAME:
+            self.chat_state.clear()
+            await self._send_message(
+                context.bot,
+                chat_id,
+                "모델명 입력 대기를 취소했습니다. 일반 명령 모드로 복귀했습니다.",
             )
         else:
             await self._send_message(context.bot, chat_id, "취소할 입력 대기 상태가 없습니다.")
@@ -1599,13 +1825,141 @@ class VibeBot:
             await self._send_all_git_status(context, chat_id)
             return
         if data == "menu:cfg":
-            await self._send_message(
-                context.bot,
-                chat_id,
-                format_rich_text_to_html(self.config.safe_summary()),
-                is_html=True,
-            )
+            await self._send_config_menu(context, chat_id)
             return
+
+        if data.startswith("cfg:"):
+            parts = data.split(":", 3)
+            if len(parts) < 3:
+                return
+            action = parts[1]
+            if action == "menu":
+                submenu = parts[2]
+                if submenu == "mode":
+                    await self._send_message(
+                        context.bot,
+                        chat_id,
+                        f"{bold_html('[AGY_MODE 선택]')}\n현재: {escape_html(self.config.effective_agy_mode_label())}\n(Windows 10에서는 accept-edits 권장)",
+                        reply_markup=self._build_mode_keyboard(),
+                        is_html=True,
+                    )
+                elif submenu == "effort":
+                    await self._send_message(
+                        context.bot,
+                        chat_id,
+                        f"{bold_html('[AGY_EFFORT 선택]')}\n현재: {escape_html(self.config.agy_effort or '(기본값)')}",
+                        reply_markup=self._build_effort_keyboard(),
+                        is_html=True,
+                    )
+                elif submenu == "timeout":
+                    await self._send_message(
+                        context.bot,
+                        chat_id,
+                        f"{bold_html('[DEFAULT_TIMEOUT_SEC 선택]')}\n현재: {self.config.default_timeout_sec}초",
+                        reply_markup=self._build_timeout_keyboard(),
+                        is_html=True,
+                    )
+                elif submenu == "model":
+                    await self._send_message(
+                        context.bot,
+                        chat_id,
+                        f"{bold_html('[AGY_MODEL 설정]')}\n현재: {escape_html(self.config.agy_model or '(기본 모델)')}",
+                        reply_markup=self._build_model_keyboard(),
+                        is_html=True,
+                    )
+                return
+
+            if action == "input" and parts[2] == "model":
+                self.chat_state.set_awaiting_model()
+                await self._send_message(
+                    context.bot,
+                    chat_id,
+                    (
+                        f"{bold_html('[AGY_MODEL 직접 입력]')}\n"
+                        f"현재 모델: {escape_html(self.config.agy_model or '(기본 모델)')}\n\n"
+                        "적용할 모델명을 입력하세요.\n"
+                        "(기본 모델 복원: - / 취소: /cancel)"
+                    ),
+                    is_html=True,
+                )
+                return
+
+            if action == "set" and len(parts) == 4:
+                key, value = parts[2], parts[3]
+                try:
+                    field_name, env_key = resolve_runtime_setting_key(key)
+                    parsed = parse_runtime_setting_value(field_name, value)
+                except ValueError as exc:
+                    await self._send_message(context.bot, chat_id, str(exc))
+                    return
+                if (
+                    field_name == "agy_skip_permissions"
+                    and parsed is True
+                    and not self.config.agy_skip_permissions
+                ):
+                    await self._send_skip_permissions_confirmation(context, chat_id)
+                    return
+                env_key, old_val, new_val = self.runtime_config.set_value(key, value)
+                self._sync_runtime_config()
+                logger.info("[CONFIG SET] key=%s old=%r new=%r", env_key, old_val, new_val)
+                await self._send_message(
+                    context.bot,
+                    chat_id,
+                    (
+                        f"{bold_html('[임시 설정 변경]')} {escape_html(env_key)}: "
+                        f"{escape_html(format_setting_value(field_name, old_val))} → "
+                        f"{bold_html(format_setting_value(field_name, new_val))}"
+                    ),
+                    is_html=True,
+                )
+                await self._send_config_menu(context, chat_id)
+                return
+
+            if action == "toggle":
+                key = parts[2]
+                toggle_map = {
+                    "skip": ("agy_skip_permissions", self.config.agy_skip_permissions),
+                    "sandbox": ("agy_sandbox", self.config.agy_sandbox),
+                    "reload": ("auto_reload", self.config.auto_reload),
+                    "notify": ("notify_lifecycle", self.config.notify_lifecycle),
+                }
+                if key not in toggle_map:
+                    return
+                field_name, cur_bool = toggle_map[key]
+                new_bool = not cur_bool
+                if key == "skip" and new_bool:
+                    await self._send_skip_permissions_confirmation(context, chat_id)
+                    return
+                env_key, old_val, new_val = self.runtime_config.set_value(
+                    key, "true" if new_bool else "false"
+                )
+                self._sync_runtime_config()
+                logger.info("[CONFIG SET] key=%s old=%r new=%r", env_key, old_val, new_val)
+                await self._send_message(
+                    context.bot,
+                    chat_id,
+                    (
+                        f"{bold_html('[임시 설정 변경]')} {escape_html(env_key)}: "
+                        f"{escape_html(format_setting_value(field_name, old_val))} → "
+                        f"{bold_html(format_setting_value(field_name, new_val))}"
+                    ),
+                    is_html=True,
+                )
+                await self._send_config_menu(context, chat_id)
+                return
+
+            if action == "reset":
+                changed = self.runtime_config.reset()
+                self._sync_runtime_config()
+                logger.info("[CONFIG RESET] target=all changed=%s", changed)
+                notice = (
+                    f"임시 설정을 .env 원본 값으로 복원했습니다: {', '.join(changed)}"
+                    if changed
+                    else "이미 .env 원본 값과 동일합니다."
+                )
+                await self._send_message(context.bot, chat_id, notice)
+                await self._send_config_menu(context, chat_id)
+                return
 
         if data.startswith("proj:"):
             alias = data.split(":", 1)[1]
@@ -1834,6 +2188,29 @@ class VibeBot:
                 )
                 return
             kind = payload.get("kind")
+            if kind == "confirm_skip_perm":
+                if decision != "ok":
+                    await self._send_message(
+                        context.bot, chat_id, "권한 자동 승인 전환을 취소했습니다."
+                    )
+                    return
+                env_key, old_val, new_val = self.runtime_config.set_value("skip", "true")
+                self._sync_runtime_config()
+                logger.info("[CONFIG SET] key=%s old=%r new=%r", env_key, old_val, new_val)
+                await self._send_message(
+                    context.bot,
+                    chat_id,
+                    (
+                        f"{bold_html('[임시 설정 변경]')} {escape_html(env_key)}: "
+                        f"{escape_html(format_setting_value('agy_skip_permissions', old_val))} → "
+                        f"{bold_html('true')}\n"
+                        "(재시작 시 .env 원본 값으로 복원됩니다.)"
+                    ),
+                    is_html=True,
+                )
+                await self._send_config_menu(context, chat_id)
+                return
+
             entry = self.projects.get(str(payload.get("alias", "")))
             if decision == "no":
                 label = "Commit & Push" if kind == "confirm_push" else "변경 취소"
@@ -1988,6 +2365,32 @@ class VibeBot:
             await self._send_push_confirmation(
                 context, chat_id, entry, user_text, source_label="직접 입력"
             )
+            return
+
+        if state == ChatStateManager.AWAITING_MODEL_NAME:
+            try:
+                env_key, old_val, new_val = self.runtime_config.set_value("model", user_text)
+            except ValueError as exc:
+                await self._send_message(
+                    context.bot,
+                    chat_id,
+                    f"{exc}\n다시 입력하거나 취소하려면 /cancel 을 입력하세요.",
+                )
+                return
+            self.chat_state.clear()
+            self._sync_runtime_config()
+            logger.info("[CONFIG SET] key=%s old=%r new=%r", env_key, old_val, new_val)
+            await self._send_message(
+                context.bot,
+                chat_id,
+                (
+                    f"{bold_html('[임시 설정 변경]')} {escape_html(env_key)}: "
+                    f"{escape_html(format_setting_value('agy_model', old_val))} → "
+                    f"{bold_html(format_setting_value('agy_model', new_val))}"
+                ),
+                is_html=True,
+            )
+            await self._send_config_menu(context, chat_id)
             return
 
         if state == ChatStateManager.AWAITING_PROJECT_TITLE:
@@ -2279,6 +2682,7 @@ def build_application(bot: VibeBot) -> Application:
     app.add_handler(CommandHandler("del", bot.cmd_del))
     app.add_handler(CommandHandler("reload", bot.cmd_reload))
     app.add_handler(CommandHandler("config", bot.cmd_config))
+    app.add_handler(CommandHandler("set", bot.cmd_set))
     app.add_handler(CommandHandler("cancel", bot.cmd_cancel))
     app.add_handler(CommandHandler("restart", bot.cmd_restart))
     app.add_handler(CallbackQueryHandler(bot.on_callback))
