@@ -548,9 +548,6 @@ class VibeBot:
         return InlineKeyboardMarkup(
             [
                 [
-                    InlineKeyboardButton("원격 PC 관리", callback_data=make_callback_data("pc", "status")),
-                ],
-                [
                     InlineKeyboardButton("모드 변경", callback_data=make_callback_data("cfg:menu", "mode")),
                     InlineKeyboardButton("추론 강도", callback_data=make_callback_data("cfg:menu", "effort")),
                 ],
@@ -582,7 +579,7 @@ class VibeBot:
                     InlineKeyboardButton("전원 모드 변경", callback_data=make_callback_data("pc", "power")),
                 ],
                 [
-                    InlineKeyboardButton("이전 메뉴", callback_data=make_callback_data("menu", "cfg")),
+                    InlineKeyboardButton("이전 메뉴", callback_data=make_callback_data("menu", "list")),
                 ],
             ]
         )
@@ -612,9 +609,118 @@ class VibeBot:
     def _format_pc_status_html(
         status: PCStatus, *, title: str = "[원격 PC 관리]"
     ) -> str:
-        lines = [bold_html(title)]
-        for line in status.format_lines():
-            lines.append(escape_html(line))
+        lhm = status.lhm_stats
+        if lhm is None:
+            lines = [bold_html(title)]
+            for line in status.format_lines():
+                if line.startswith("- 메모리 사용률:"):
+                    lines.append(
+                        f"- {bold_html('메모리 사용률')}:{escape_html(line[len('- 메모리 사용률:'):])}"
+                    )
+                elif line.startswith("- 현재 전원 모드:"):
+                    lines.append(
+                        f"- {bold_html('현재 전원 모드')}:{escape_html(line[len('- 현재 전원 모드:'):])}"
+                    )
+                else:
+                    lines.append(escape_html(line))
+            return "\n".join(lines)
+
+        def _fmt_pct(val: Optional[float]) -> str:
+            return f"{val:.1f}%" if val is not None else "N/A"
+
+        def _fmt_mhz(val: Optional[float]) -> str:
+            return f"{val:,.0f} MHz" if val is not None else "N/A"
+
+        def _fmt_temp(val: Optional[float]) -> str:
+            return f"{val:.1f}°C" if val is not None else "N/A"
+
+        def _fmt_watt(val: Optional[float]) -> str:
+            return f"{val:.1f} W" if val is not None else "N/A"
+
+        lines: list[str] = [bold_html(title)]
+        if status.active_power_scheme is not None:
+            lines.append(f"{bold_html('전원 모드')}: {escape_html(status.active_power_scheme.name)}")
+        elif status.power_error:
+            lines.append(f"{bold_html('전원 모드')}: 조회 실패 ({escape_html(status.power_error)})")
+        else:
+            lines.append(f"{bold_html('전원 모드')}: 알 수 없음")
+
+        if status.error:
+            lines.append(f"{bold_html('메모리')}: 조회 실패 ({escape_html(status.error)})")
+        elif (
+            status.memory_percent is not None
+            and status.memory_used_gb is not None
+            and status.memory_total_gb is not None
+        ):
+            lines.append(
+                f"{bold_html('메모리')}: "
+                + escape_html(
+                    f"{status.memory_percent:.1f}% "
+                    f"({status.memory_used_gb:.1f} / {status.memory_total_gb:.1f} GB)"
+                )
+            )
+        else:
+            lines.append(f"{bold_html('메모리')}: 알 수 없음")
+
+        cpu = lhm.cpu
+        cpu_load = cpu.load_pct if (cpu and cpu.load_pct is not None) else status.cpu_percent
+        cpu_clock = cpu.clock_mhz if cpu else None
+        cpu_temp = cpu.temp_c if (cpu and cpu.temp_c is not None) else status.cpu_temp
+        cpu_power = cpu.power_w if cpu else None
+        lines.extend(
+            [
+                "",
+                bold_html("CPU"),
+                escape_html(f"사용률: {_fmt_pct(cpu_load)} | 클럭: {_fmt_mhz(cpu_clock)}"),
+                escape_html(f"온도: {_fmt_temp(cpu_temp)} | 전력: {_fmt_watt(cpu_power)}"),
+            ]
+        )
+
+        gpu = lhm.gpu
+        if gpu is not None:
+            gpu_header = (
+                f"{bold_html('GPU')} ({escape_html(gpu.name)})"
+                if gpu.name
+                else bold_html("GPU")
+            )
+            clock_str = _fmt_mhz(gpu.core_clock_mhz)
+            if gpu.mem_clock_mhz is not None:
+                clock_str = f"{clock_str} (메모리 {_fmt_mhz(gpu.mem_clock_mhz)})"
+            lines.extend(
+                [
+                    "",
+                    gpu_header,
+                    escape_html(f"사용률: {_fmt_pct(gpu.load_pct)} | 클럭: {clock_str}"),
+                    escape_html(f"온도: {_fmt_temp(gpu.temp_c)} | 전력: {_fmt_watt(gpu.power_w)}"),
+                ]
+            )
+
+        lhm_bat = lhm.battery
+        if lhm_bat is not None:
+            level = (
+                lhm_bat.level_pct
+                if lhm_bat.level_pct is not None
+                else (status.battery.percent if status.battery is not None else None)
+            )
+            lines.extend(
+                [
+                    "",
+                    bold_html("전력 (배터리)"),
+                    escape_html(f"배터리 잔량: {_fmt_pct(level)}"),
+                    escape_html(
+                        f"충전: {_fmt_watt(lhm_bat.charge_w)} | 방전: {_fmt_watt(lhm_bat.discharge_w)}"
+                    ),
+                ]
+            )
+        elif status.battery is not None:
+            lines.extend(
+                [
+                    "",
+                    bold_html("전력 (배터리)"),
+                    escape_html(status.battery.format_line().removeprefix("- ")),
+                ]
+            )
+
         return "\n".join(lines)
 
     async def _send_pc_status(
@@ -990,7 +1096,10 @@ class VibeBot:
             ]
         )
         rows.append(
-            [InlineKeyboardButton("현재 설정", callback_data=make_callback_data("menu", "cfg"))]
+            [
+                InlineKeyboardButton("현재 설정", callback_data=make_callback_data("menu", "cfg")),
+                InlineKeyboardButton("원격 PC 관리", callback_data=make_callback_data("pc", "status")),
+            ]
         )
         return InlineKeyboardMarkup(rows)
 

@@ -69,15 +69,24 @@ from config import (
 from git_helper import GitHelper, suggest_commit_message
 import sys_helper
 from sys_helper import (
+    BatteryStatus,
+    LhmBatteryStats,
+    LhmCpuStats,
+    LhmGpuStats,
+    LhmHardwareStats,
     PCStatus,
     PowerScheme,
     decode_windows_output,
     extract_lhm_cpu_temperature,
+    extract_lhm_hardware_stats,
+    format_battery_remaining_time,
     get_cpu_temperature,
+    get_lhm_hardware_stats,
     get_pc_status,
     get_power_schemes,
     is_valid_guid,
     parse_active_power_scheme,
+    parse_lhm_numeric_value,
     parse_power_schemes,
     parse_temperature_value,
     set_power_scheme,
@@ -988,7 +997,7 @@ class SysHelperAndRemotePCTests(unittest.TestCase):
         text_disconnected = disconnected.format_text()
         self.assertIn("CPU 사용률: 18.4%", text_disconnected)
         self.assertIn("메모리 사용률: 52.3% (8.37 / 16.00 GB)", text_disconnected)
-        self.assertIn("CPU 온도: 확인 불가 (LHM 미연결)", text_disconnected)
+        self.assertIn("센서 상세: 확인 불가 (LHM 미연결)", text_disconnected)
         self.assertIn("현재 전원 모드: 균형 조정", text_disconnected)
 
         connected = PCStatus(
@@ -1126,6 +1135,8 @@ class SysHelperAndRemotePCTests(unittest.TestCase):
         ):
             temp = asyncio.run(get_cpu_temperature("http://localhost:8085/data.json", timeout_sec=0.5))
             self.assertIsNone(temp)
+            stats = asyncio.run(get_lhm_hardware_stats("http://localhost:8085/data.json", timeout_sec=0.5))
+            self.assertIsNone(stats)
 
         async def fake_run_powercfg(*args: str, **kwargs: object) -> tuple[int, str, str]:
             if args == ("/getactivescheme",):
@@ -1134,6 +1145,7 @@ class SysHelperAndRemotePCTests(unittest.TestCase):
 
         with (
             patch.object(sys_helper, "_read_cpu_and_memory_sync", return_value=(12.5, 44.0, 7.04, 16.0)),
+            patch.object(sys_helper, "_read_battery_sync", return_value=None),
             patch.object(sys_helper, "_run_powercfg", side_effect=fake_run_powercfg),
             patch.object(sys_helper.urllib.request, "urlopen", side_effect=TimeoutError("timed out")),
         ):
@@ -1141,10 +1153,17 @@ class SysHelperAndRemotePCTests(unittest.TestCase):
             self.assertEqual(status.cpu_percent, 12.5)
             self.assertEqual(status.memory_percent, 44.0)
             self.assertIsNone(status.cpu_temp)
+            self.assertIsNone(status.lhm_stats)
             self.assertIsNotNone(status.active_power_scheme)
             assert status.active_power_scheme is not None
             self.assertEqual(status.active_power_scheme.name, "균형 조정")
-            self.assertIn("CPU 온도: 확인 불가 (LHM 미연결)", status.format_text())
+            self.assertIn("센서 상세: 확인 불가 (LHM 미연결)", status.format_text())
+            html = VibeBot._format_pc_status_html(status)
+            self.assertIn("<b>[원격 PC 관리]</b>", html)
+            self.assertIn("- <b>메모리 사용률</b>: 44.0%", html)
+            self.assertIn("- <b>현재 전원 모드</b>: 균형 조정", html)
+            self.assertIn("센서 상세: 확인 불가 (LHM 미연결)", html)
+            self.assertNotIn("<b>GPU</b>", html)
 
     def test_lhm_config_validation_and_custom_values(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1225,6 +1244,7 @@ class SysHelperAndRemotePCTests(unittest.TestCase):
 
         with (
             patch.object(sys_helper, "_read_cpu_and_memory_sync", return_value=(25.0, 50.0, 8.0, 16.0)),
+            patch.object(sys_helper, "_read_battery_sync", return_value=None),
             patch.object(sys_helper, "_run_powercfg", side_effect=fake_run_powercfg),
             patch.object(sys_helper.urllib.request, "urlopen", return_value=_FakeResponse()),
         ):
@@ -1232,7 +1252,8 @@ class SysHelperAndRemotePCTests(unittest.TestCase):
             self.assertEqual(status.cpu_percent, 25.0)
             self.assertEqual(status.memory_percent, 50.0)
             self.assertEqual(status.cpu_temp, 46.5)
-            self.assertIn("CPU 온도: 46.5°C", status.format_text())
+            self.assertIsNotNone(status.lhm_stats)
+            self.assertIn("온도: 46.5°C", status.format_text())
             self.assertIsNotNone(status.active_power_scheme)
             assert status.active_power_scheme is not None
             self.assertEqual(status.active_power_scheme.name, "고성능")
@@ -1253,17 +1274,428 @@ class SysHelperAndRemotePCTests(unittest.TestCase):
             self.assertFalse(bad.success)
             self.assertIn("유효하지 않은", bad.message)
 
+    def test_battery_status_formatting_hidden_when_absent_and_psutil_fallback(self) -> None:
+        self.assertEqual(format_battery_remaining_time(None), "")
+        self.assertEqual(format_battery_remaining_time(-1), "")
+        self.assertEqual(format_battery_remaining_time(0), "")
+        self.assertEqual(format_battery_remaining_time(45), "1분 미만")
+        self.assertEqual(format_battery_remaining_time(900), "약 15분")
+        self.assertEqual(format_battery_remaining_time(7200), "약 2시간")
+        self.assertEqual(format_battery_remaining_time(8100), "약 2시간 15분")
+        self.assertEqual(format_battery_remaining_time(8 * 86400), "")
+
+        scheme = PowerScheme("381b4222-f694-41f0-9685-ff5bb260df2e", "균형 조정", True)
+        # Desktop / no battery -> battery line is hidden (Option B)
+        desktop = PCStatus(
+            cpu_percent=10.0,
+            memory_percent=40.0,
+            memory_used_gb=6.4,
+            memory_total_gb=16.0,
+            active_power_scheme=scheme,
+            battery=None,
+        )
+        self.assertNotIn("배터리:", desktop.format_text())
+
+        # Laptop plugged in
+        plugged = PCStatus(
+            cpu_percent=10.0,
+            memory_percent=40.0,
+            memory_used_gb=6.4,
+            memory_total_gb=16.0,
+            active_power_scheme=scheme,
+            battery=BatteryStatus(percent=80.0, power_plugged=True, secs_left=None),
+        )
+        self.assertIn("- 배터리: 80% (전원 연결됨)", plugged.format_text())
+
+        # Laptop on battery with remaining time
+        discharging = PCStatus(
+            cpu_percent=10.0,
+            memory_percent=40.0,
+            memory_used_gb=6.4,
+            memory_total_gb=16.0,
+            active_power_scheme=scheme,
+            battery=BatteryStatus(percent=64.0, power_plugged=False, secs_left=8100),
+        )
+        self.assertIn("- 배터리: 64% (배터리 사용 중, 약 2시간 15분 남음)", discharging.format_text())
+
+        # Laptop on battery without remaining time
+        discharging_no_eta = PCStatus(
+            cpu_percent=10.0,
+            memory_percent=40.0,
+            memory_used_gb=6.4,
+            memory_total_gb=16.0,
+            active_power_scheme=scheme,
+            battery=BatteryStatus(percent=50.5, power_plugged=False, secs_left=None),
+        )
+        self.assertIn("- 배터리: 50.5% (배터리 사용 중)", discharging_no_eta.format_text())
+
+        # _read_battery_sync handles present, None, sentinel secsleft, and exception
+        class _FakeBattery:
+            def __init__(self, percent: float, secsleft: int, power_plugged: bool) -> None:
+                self.percent = percent
+                self.secsleft = secsleft
+                self.power_plugged = power_plugged
+
+        class _FakePsutil:
+            POWER_TIME_UNKNOWN = -1
+            POWER_TIME_UNLIMITED = -2
+
+            def __init__(self, result: object = None, exc: Exception | None = None) -> None:
+                self._result = result
+                self._exc = exc
+
+            def sensors_battery(self) -> object:
+                if self._exc is not None:
+                    raise self._exc
+                return self._result
+
+        with patch.object(sys_helper, "psutil", _FakePsutil(None)):
+            self.assertIsNone(sys_helper._read_battery_sync())
+
+        with patch.object(sys_helper, "psutil", _FakePsutil(exc=OSError("no sensor"))):
+            self.assertIsNone(sys_helper._read_battery_sync())
+
+        with patch.object(
+            sys_helper, "psutil", _FakePsutil(_FakeBattery(85.0, -2, True))
+        ):
+            res = sys_helper._read_battery_sync()
+            self.assertEqual(res, BatteryStatus(percent=85.0, power_plugged=True, secs_left=None))
+
+        with patch.object(
+            sys_helper, "psutil", _FakePsutil(_FakeBattery(42.0, 5400, False))
+        ):
+            res = sys_helper._read_battery_sync()
+            self.assertEqual(res, BatteryStatus(percent=42.0, power_plugged=False, secs_left=5400))
+
+        # get_pc_status integrates battery and hides line when None
+        async def fake_run_powercfg(*args: str, **kwargs: object) -> tuple[int, str, str]:
+            return 0, "전원 구성표 GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (균형 조정)", ""
+
+        with (
+            patch.object(sys_helper, "_read_cpu_and_memory_sync", return_value=(15.0, 45.0, 7.2, 16.0)),
+            patch.object(
+                sys_helper,
+                "_read_battery_sync",
+                return_value=BatteryStatus(percent=92.0, power_plugged=True, secs_left=None),
+            ),
+            patch.object(sys_helper, "_run_powercfg", side_effect=fake_run_powercfg),
+            patch.object(sys_helper, "get_lhm_hardware_stats", return_value=None),
+        ):
+            status = asyncio.run(get_pc_status())
+            self.assertIn("- 배터리: 92% (전원 연결됨)", status.format_text())
+
+        with (
+            patch.object(sys_helper, "_read_cpu_and_memory_sync", return_value=(15.0, 45.0, 7.2, 16.0)),
+            patch.object(sys_helper, "_read_battery_sync", return_value=None),
+            patch.object(sys_helper, "_run_powercfg", side_effect=fake_run_powercfg),
+            patch.object(sys_helper, "get_lhm_hardware_stats", return_value=None),
+        ):
+            status = asyncio.run(get_pc_status())
+            self.assertIsNone(status.battery)
+            self.assertNotIn("배터리:", status.format_text())
+
+    def test_lhm_numeric_parser_and_full_hardware_stats_parsing(self) -> None:
+        self.assertEqual(parse_lhm_numeric_value("48.5 °C", unit_kind="temp"), 48.5)
+        self.assertEqual(parse_lhm_numeric_value("46,5 °C", unit_kind="temp"), 46.5)
+        self.assertEqual(parse_lhm_numeric_value("12.3 W", unit_kind="power"), 12.3)
+        self.assertEqual(parse_lhm_numeric_value("500 mW", unit_kind="power"), 0.5)
+        self.assertEqual(parse_lhm_numeric_value("2,400 MHz", unit_kind="clock"), 2400.0)
+        self.assertEqual(parse_lhm_numeric_value("2,400.5 MHz", unit_kind="clock"), 2400.5)
+        self.assertEqual(parse_lhm_numeric_value("1.234,5 MHz", unit_kind="clock"), 1234.5)
+        self.assertEqual(parse_lhm_numeric_value("2.4 GHz", unit_kind="clock"), 2400.0)
+        self.assertEqual(parse_lhm_numeric_value("80.0 %", unit_kind="percent"), 80.0)
+        self.assertIsNone(parse_lhm_numeric_value("-"))
+        self.assertIsNone(parse_lhm_numeric_value("N/A"))
+
+        full_lhm = {
+            "id": 0,
+            "Text": "Sensor",
+            "Children": [
+                {
+                    "id": 1,
+                    "Text": "MACBOOK-PRO",
+                    "ImageURL": "images_icon/computer.png",
+                    "Children": [
+                        {
+                            "id": 10,
+                            "Text": "Intel Core i9-9880H",
+                            "ImageURL": "images_icon/cpu.png",
+                            "Children": [
+                                {
+                                    "Text": "Clocks",
+                                    "ImageURL": "images_icon/clock.png",
+                                    "Children": [
+                                        {"Text": "Bus Speed", "Value": "99.8 MHz", "Children": []},
+                                        {"Text": "CPU Core #1", "Value": "2,200 MHz", "Children": []},
+                                        {"Text": "CPU Core #2", "Value": "2,400 MHz", "Children": []},
+                                    ],
+                                },
+                                {
+                                    "Text": "Temperatures",
+                                    "ImageURL": "images_icon/temperature.png",
+                                    "Children": [
+                                        {"Text": "CPU Core #1", "Value": "46.0 °C", "Children": []},
+                                        {"Text": "CPU Package", "Value": "48.5 °C", "Children": []},
+                                    ],
+                                },
+                                {
+                                    "Text": "Load",
+                                    "ImageURL": "images_icon/load.png",
+                                    "Children": [
+                                        {"Text": "CPU Total", "Value": "8.4 %", "Children": []},
+                                        {"Text": "CPU Core #1", "Value": "12.0 %", "Children": []},
+                                    ],
+                                },
+                                {
+                                    "Text": "Powers",
+                                    "ImageURL": "images_icon/power.png",
+                                    "Children": [
+                                        {"Text": "CPU Cores", "Value": "5.1 W", "Children": []},
+                                        {"Text": "CPU Package", "Value": "7.2 W", "Children": []},
+                                    ],
+                                },
+                            ],
+                        },
+                        {
+                            "id": 20,
+                            "Text": "Intel(R) UHD Graphics 630",
+                            "ImageURL": "images_icon/intel.png",
+                            "Children": [
+                                {
+                                    "Text": "Load",
+                                    "ImageURL": "images_icon/load.png",
+                                    "Children": [{"Text": "D3D 3D", "Value": "0.5 %", "Children": []}],
+                                },
+                            ],
+                        },
+                        {
+                            "id": 30,
+                            "Text": "AMD Radeon(TM) Pro 5500M",
+                            "ImageURL": "images_icon/ati.png",
+                            "Children": [
+                                {
+                                    "Text": "Clocks",
+                                    "ImageURL": "images_icon/clock.png",
+                                    "Children": [
+                                        {"Text": "GPU Core", "Value": "300 MHz", "Children": []},
+                                        {"Text": "GPU Memory", "Value": "200 MHz", "Children": []},
+                                    ],
+                                },
+                                {
+                                    "Text": "Temperatures",
+                                    "ImageURL": "images_icon/temperature.png",
+                                    "Children": [
+                                        {"Text": "GPU Hot Spot", "Value": "51.0 °C", "Children": []},
+                                        {"Text": "GPU Core", "Value": "45.0 °C", "Children": []},
+                                    ],
+                                },
+                                {
+                                    "Text": "Load",
+                                    "ImageURL": "images_icon/load.png",
+                                    "Children": [{"Text": "GPU Core", "Value": "1.0 %", "Children": []}],
+                                },
+                                {
+                                    "Text": "Powers",
+                                    "ImageURL": "images_icon/power.png",
+                                    "Children": [{"Text": "GPU Core", "Value": "5.1 W", "Children": []}],
+                                },
+                            ],
+                        },
+                        {
+                            "id": 40,
+                            "Text": "bq20z451",
+                            "ImageURL": "images_icon/battery.png",
+                            "Children": [
+                                {
+                                    "Text": "Levels",
+                                    "ImageURL": "images_icon/level.png",
+                                    "Children": [{"Text": "Charge Level", "Value": "80.0 %", "Children": []}],
+                                },
+                                {
+                                    "Text": "Powers",
+                                    "ImageURL": "images_icon/power.png",
+                                    "Children": [
+                                        {"Text": "Charge Rate", "Value": "0.0 W", "Children": []},
+                                        {"Text": "Discharge Rate", "Value": "0.0 W", "Children": []},
+                                    ],
+                                },
+                            ],
+                        },
+                    ],
+                }
+            ],
+        }
+
+        stats = extract_lhm_hardware_stats(full_lhm)
+        self.assertIsNotNone(stats.cpu)
+        assert stats.cpu is not None
+        self.assertEqual(stats.cpu.load_pct, 8.4)
+        self.assertEqual(stats.cpu.clock_mhz, 2300.0)
+        self.assertEqual(stats.cpu.temp_c, 48.5)
+        self.assertEqual(stats.cpu.power_w, 7.2)
+
+        # Discrete AMD GPU must take priority over integrated Intel UHD GPU
+        self.assertIsNotNone(stats.gpu)
+        assert stats.gpu is not None
+        self.assertEqual(stats.gpu.name, "AMD Radeon Pro 5500M")
+        self.assertEqual(stats.gpu.load_pct, 1.0)
+        self.assertEqual(stats.gpu.core_clock_mhz, 300.0)
+        self.assertEqual(stats.gpu.mem_clock_mhz, 200.0)
+        self.assertEqual(stats.gpu.temp_c, 45.0)
+        self.assertEqual(stats.gpu.power_w, 5.1)
+
+        self.assertIsNotNone(stats.battery)
+        assert stats.battery is not None
+        self.assertEqual(stats.battery.level_pct, 80.0)
+        self.assertEqual(stats.battery.charge_w, 0.0)
+        self.assertEqual(stats.battery.discharge_w, 0.0)
+
+        status = PCStatus(
+            cpu_percent=12.0,
+            memory_percent=48.2,
+            memory_used_gb=7.71,
+            memory_total_gb=16.0,
+            active_power_scheme=PowerScheme("381b4222-f694-41f0-9685-ff5bb260df2e", "균형 조정", True),
+            cpu_temp=stats.cpu.temp_c,
+            lhm_stats=stats,
+        )
+        html = VibeBot._format_pc_status_html(status)
+        self.assertIn("<b>[원격 PC 관리]</b>", html)
+        self.assertIn("<b>전원 모드</b>: 균형 조정", html)
+        self.assertIn("<b>메모리</b>: 48.2% (7.7 / 16.0 GB)", html)
+        self.assertIn("<b>CPU</b>", html)
+        self.assertIn("사용률: 8.4% | 클럭: 2,300 MHz", html)
+        self.assertIn("온도: 48.5°C | 전력: 7.2 W", html)
+        self.assertIn("<b>GPU</b> (AMD Radeon Pro 5500M)", html)
+        self.assertIn("사용률: 1.0% | 클럭: 300 MHz (메모리 200 MHz)", html)
+        self.assertIn("온도: 45.0°C | 전력: 5.1 W", html)
+        self.assertIn("<b>전력 (배터리)</b>", html)
+        self.assertIn("배터리 잔량: 80.0%", html)
+        self.assertIn("충전: 0.0 W | 방전: 0.0 W", html)
+
+    def test_lhm_partial_sensors_missing_gpu_power_and_battery_node(self) -> None:
+        partial_lhm = {
+            "Text": "Sensor",
+            "Children": [
+                {
+                    "Text": "DESKTOP-WIN10",
+                    "ImageURL": "images_icon/computer.png",
+                    "Children": [
+                        {
+                            "Text": "AMD Ryzen 7 7800X3D",
+                            "ImageURL": "images_icon/cpu.png",
+                            "Children": [
+                                {
+                                    "Text": "Temperatures",
+                                    "ImageURL": "images_icon/temperature.png",
+                                    "Children": [
+                                        {"Text": "Core (Tctl/Tdie)", "Value": "54.2 °C", "Children": []}
+                                    ],
+                                },
+                                {
+                                    "Text": "Powers",
+                                    "ImageURL": "images_icon/power.png",
+                                    "Children": [
+                                        {"Text": "CPU Cores", "Value": "32.5 W", "Children": []}
+                                    ],
+                                },
+                            ],
+                        },
+                        {
+                            "Text": "NVIDIA GeForce RTX 4070",
+                            "ImageURL": "images_icon/nvidia.png",
+                            "Children": [
+                                {
+                                    "Text": "Clocks",
+                                    "ImageURL": "images_icon/clock.png",
+                                    "Children": [
+                                        {"Text": "GPU Core", "Value": "1,920 MHz", "Children": []}
+                                    ],
+                                },
+                                {
+                                    "Text": "Temperatures",
+                                    "ImageURL": "images_icon/temperature.png",
+                                    "Children": [
+                                        {"Text": "GPU Hot Spot", "Value": "58.0 °C", "Children": []}
+                                    ],
+                                },
+                                {
+                                    "Text": "Load",
+                                    "ImageURL": "images_icon/load.png",
+                                    "Children": [
+                                        {"Text": "GPU Core", "Value": "24.0 %", "Children": []}
+                                    ],
+                                },
+                            ],
+                        },
+                    ],
+                }
+            ],
+        }
+
+        stats = extract_lhm_hardware_stats(partial_lhm)
+        self.assertIsNotNone(stats.cpu)
+        assert stats.cpu is not None
+        self.assertIsNone(stats.cpu.load_pct)
+        self.assertIsNone(stats.cpu.clock_mhz)
+        self.assertEqual(stats.cpu.temp_c, 54.2)
+        self.assertEqual(stats.cpu.power_w, 32.5)
+
+        self.assertIsNotNone(stats.gpu)
+        assert stats.gpu is not None
+        self.assertEqual(stats.gpu.name, "NVIDIA GeForce RTX 4070")
+        self.assertEqual(stats.gpu.load_pct, 24.0)
+        self.assertEqual(stats.gpu.core_clock_mhz, 1920.0)
+        self.assertIsNone(stats.gpu.mem_clock_mhz)
+        self.assertEqual(stats.gpu.temp_c, 58.0)
+        self.assertIsNone(stats.gpu.power_w)
+
+        self.assertIsNone(stats.battery)
+
+        # CPU load falls back to psutil value (19.5%), missing metrics show N/A, battery omitted
+        status = PCStatus(
+            cpu_percent=19.5,
+            memory_percent=61.0,
+            memory_used_gb=19.52,
+            memory_total_gb=32.0,
+            active_power_scheme=PowerScheme("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c", "고성능", True),
+            cpu_temp=stats.cpu.temp_c,
+            battery=None,
+            lhm_stats=stats,
+        )
+        html = VibeBot._format_pc_status_html(status)
+        self.assertIn("사용률: 19.5% | 클럭: N/A", html)
+        self.assertIn("온도: 54.2°C | 전력: 32.5 W", html)
+        self.assertIn("<b>GPU</b> (NVIDIA GeForce RTX 4070)", html)
+        self.assertIn("사용률: 24.0% | 클럭: 1,920 MHz", html)
+        self.assertNotIn("(메모리", html)
+        self.assertIn("온도: 58.0°C | 전력: N/A", html)
+        self.assertNotIn("전력 (배터리)", html)
+
     def test_remote_pc_keyboards_labels_and_callback_limits(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             vb = VibeBot(_make_config(Path(tmp)))
             cfg_kb = vb._build_config_keyboard()
-            self.assertEqual(cfg_kb.inline_keyboard[0][0].text, "원격 PC 관리")
             cfg_labels = [btn.text for row in cfg_kb.inline_keyboard for btn in row]
-            self.assertIn("원격 PC 관리", cfg_labels)
+            self.assertNotIn("원격 PC 관리", cfg_labels)
+
+            main_kb = VibeBot._build_main_menu_keyboard([])
+            self.assertEqual(
+                [btn.text for btn in main_kb.inline_keyboard[-1]],
+                ["현재 설정", "원격 PC 관리"],
+            )
+            self.assertEqual(
+                main_kb.inline_keyboard[-1][1].callback_data,
+                make_callback_data("pc", "status"),
+            )
 
             pc_kb = VibeBot._build_pc_status_keyboard()
             pc_labels = [btn.text for row in pc_kb.inline_keyboard for btn in row]
             self.assertEqual(pc_labels, ["새로고침", "전원 모드 변경", "이전 메뉴"])
+            self.assertEqual(
+                pc_kb.inline_keyboard[-1][0].callback_data,
+                make_callback_data("menu", "list"),
+            )
 
             schemes = [
                 PowerScheme("381b4222-f694-41f0-9685-ff5bb260df2e", "균형 조정", True),
