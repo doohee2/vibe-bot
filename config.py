@@ -62,6 +62,8 @@ READ_ONLY_SETTINGS: set[str] = {
     "RUN_IN_BACKGROUND",
     "WORKSPACE_ROOT",
     "AUTO_RELOAD_INTERVAL_SEC",
+    "LHM_URL",
+    "LHM_TIMEOUT_SEC",
 }
 
 
@@ -116,6 +118,21 @@ def _parse_int(raw: str | None, default: int, *, min_value: int | None = None, n
     return value
 
 
+def _parse_float(
+    raw: str | None, default: float, *, min_value: float | None = None, name: str = ""
+) -> float:
+    if raw is None or raw.strip() == "":
+        value = default
+    else:
+        try:
+            value = float(raw.strip())
+        except ValueError as exc:
+            raise ValueError(f"환경 변수 {name or '값'}은(는) 숫자여야 합니다: {raw!r}") from exc
+    if min_value is not None and value < min_value:
+        raise ValueError(f"환경 변수 {name or '값'}은(는) {min_value} 이상이어야 합니다: {value}")
+    return value
+
+
 def _atomic_write_json(path: Path, data: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_suffix(path.suffix + ".tmp")
@@ -142,6 +159,8 @@ class AppConfig:
     auto_reload: bool = True
     auto_reload_interval_sec: int = 3
     notify_lifecycle: bool = True
+    lhm_url: str = "http://localhost:8085/data.json"
+    lhm_timeout_sec: float = 2.0
 
     @property
     def projects_file(self) -> Path:
@@ -182,6 +201,8 @@ class AppConfig:
             f"- AUTO_RELOAD: {'true' if self.auto_reload else 'false'}",
             f"- AUTO_RELOAD_INTERVAL_SEC: {self.auto_reload_interval_sec}",
             f"- NOTIFY_LIFECYCLE: {'true' if self.notify_lifecycle else 'false'}",
+            f"- LHM_URL: {self.lhm_url}",
+            f"- LHM_TIMEOUT_SEC: {self.lhm_timeout_sec}",
             "",
             "옵션 변경은 .env 수정 시 자동 재시작(또는 수동 재시작)으로 반영됩니다.",
         ]
@@ -246,6 +267,17 @@ def _build_config_from_mapping(
         name="AUTO_RELOAD_INTERVAL_SEC",
     )
     notify_lifecycle = _parse_bool(get_val("NOTIFY_LIFECYCLE", None), default=True)
+    lhm_url = (get_val("LHM_URL", "") or "").strip() or "http://localhost:8085/data.json"
+    if not (lhm_url.startswith("http://") or lhm_url.startswith("https://")):
+        raise ValueError(
+            f"환경 변수 LHM_URL 은 http:// 또는 https:// 로 시작해야 합니다: {lhm_url!r}"
+        )
+    lhm_timeout_sec = _parse_float(
+        get_val("LHM_TIMEOUT_SEC", None),
+        2.0,
+        min_value=0.1,
+        name="LHM_TIMEOUT_SEC",
+    )
 
     return AppConfig(
         base_dir=resolved_base,
@@ -265,6 +297,8 @@ def _build_config_from_mapping(
         auto_reload=auto_reload,
         auto_reload_interval_sec=auto_reload_interval_sec,
         notify_lifecycle=notify_lifecycle,
+        lhm_url=lhm_url,
+        lhm_timeout_sec=lhm_timeout_sec,
     )
 
 
@@ -459,6 +493,8 @@ class RuntimeConfigManager:
             _line("AUTO_RELOAD", "auto_reload"),
             f"- AUTO_RELOAD_INTERVAL_SEC: {cur.auto_reload_interval_sec}",
             _line("NOTIFY_LIFECYCLE", "notify_lifecycle"),
+            f"- LHM_URL: {cur.lhm_url}",
+            f"- LHM_TIMEOUT_SEC: {cur.lhm_timeout_sec}",
             "",
             "실행 중 /set 명령이나 아래 버튼으로 임시 변경할 수 있으며, "
             "재시작 시 .env 원본 값으로 자동 복원됩니다.",

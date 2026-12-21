@@ -50,6 +50,13 @@ from config import (
     validate_env_file,
 )
 from git_helper import GitHelper, suggest_commit_message
+from sys_helper import (
+    PCStatus,
+    PowerScheme,
+    get_pc_status,
+    get_power_schemes,
+    set_power_scheme,
+)
 
 logger = logging.getLogger("vibe-bot")
 
@@ -63,7 +70,14 @@ EXIT_CODE_NORMAL = 0
 EXIT_CODE_DUPLICATE = 2
 EXIT_CODE_RESTART = 3
 
-WATCHED_FILENAMES = ("bot.py", "config.py", "agy_runner.py", "git_helper.py", ".env")
+WATCHED_FILENAMES = (
+    "bot.py",
+    "config.py",
+    "agy_runner.py",
+    "git_helper.py",
+    "sys_helper.py",
+    ".env",
+)
 RELOAD_DEBOUNCE_SEC = 2.0
 
 
@@ -534,6 +548,9 @@ class VibeBot:
         return InlineKeyboardMarkup(
             [
                 [
+                    InlineKeyboardButton("원격 PC 관리", callback_data=make_callback_data("pc", "status")),
+                ],
+                [
                     InlineKeyboardButton("모드 변경", callback_data=make_callback_data("cfg:menu", "mode")),
                     InlineKeyboardButton("추론 강도", callback_data=make_callback_data("cfg:menu", "effort")),
                 ],
@@ -554,6 +571,133 @@ class VibeBot:
                     InlineKeyboardButton("프로젝트 목록", callback_data=make_callback_data("menu", "list")),
                 ],
             ]
+        )
+
+    @staticmethod
+    def _build_pc_status_keyboard() -> InlineKeyboardMarkup:
+        return InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("새로고침", callback_data=make_callback_data("pc", "status")),
+                    InlineKeyboardButton("전원 모드 변경", callback_data=make_callback_data("pc", "power")),
+                ],
+                [
+                    InlineKeyboardButton("이전 메뉴", callback_data=make_callback_data("menu", "cfg")),
+                ],
+            ]
+        )
+
+    @staticmethod
+    def _build_power_scheme_keyboard(schemes: list[PowerScheme]) -> InlineKeyboardMarkup:
+        rows: list[list[InlineKeyboardButton]] = []
+        for scheme in schemes:
+            label = f"[현재] {scheme.name}" if scheme.is_active else scheme.name
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        label,
+                        callback_data=make_callback_data("pc:set", scheme.guid),
+                    )
+                ]
+            )
+        rows.append(
+            [
+                InlineKeyboardButton("새로고침", callback_data=make_callback_data("pc", "power")),
+                InlineKeyboardButton("이전 메뉴", callback_data=make_callback_data("pc", "status")),
+            ]
+        )
+        return InlineKeyboardMarkup(rows)
+
+    @staticmethod
+    def _format_pc_status_html(
+        status: PCStatus, *, title: str = "[원격 PC 관리]"
+    ) -> str:
+        lines = [bold_html(title)]
+        for line in status.format_lines():
+            lines.append(escape_html(line))
+        return "\n".join(lines)
+
+    async def _send_pc_status(
+        self,
+        context: ContextTypes.DEFAULT_TYPE,
+        chat_id: int,
+        *,
+        prefix_html: str = "",
+    ) -> None:
+        try:
+            await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+        except Exception:
+            pass
+        status = await get_pc_status(
+            lhm_url=self.config.lhm_url,
+            lhm_timeout_sec=self.config.lhm_timeout_sec,
+        )
+        status_html = self._format_pc_status_html(status)
+        body = f"{prefix_html}\n\n{status_html}" if prefix_html else status_html
+        await self._send_message(
+            context.bot,
+            chat_id,
+            body,
+            reply_markup=self._build_pc_status_keyboard(),
+            is_html=True,
+        )
+
+    async def _send_power_scheme_picker(
+        self, context: ContextTypes.DEFAULT_TYPE, chat_id: int
+    ) -> None:
+        try:
+            await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+        except Exception:
+            pass
+        schemes, err = await get_power_schemes()
+        if err or not schemes:
+            await self._send_message(
+                context.bot,
+                chat_id,
+                f"{bold_html('[전원 모드 목록 조회 실패]')}\n{escape_html(err or '전원 모드를 찾지 못했습니다.')}",
+                reply_markup=self._build_pc_status_keyboard(),
+                is_html=True,
+            )
+            return
+
+        active = next((s for s in schemes if s.is_active), None)
+        active_label = active.name if active else "(알 수 없음)"
+        text = (
+            f"{bold_html('[전원 모드 변경]')}\n"
+            f"현재 활성 모드: {bold_html(active_label)}\n"
+            f"조회된 전원 모드: {len(schemes)}개\n\n"
+            "적용할 전원 모드를 선택하세요."
+        )
+        await self._send_message(
+            context.bot,
+            chat_id,
+            text,
+            reply_markup=self._build_power_scheme_keyboard(schemes),
+            is_html=True,
+        )
+
+    async def _handle_set_power_scheme(
+        self, context: ContextTypes.DEFAULT_TYPE, chat_id: int, guid: str
+    ) -> None:
+        try:
+            await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+        except Exception:
+            pass
+        result = await set_power_scheme(guid)
+        logger.info(
+            "[PC POWER] guid=%s success=%s msg=%s",
+            guid,
+            result.success,
+            format_log_preview(result.message, max_len=120),
+        )
+        header = "[전원 모드 변경 완료]" if result.success else "[전원 모드 변경 실패]"
+        prefix_lines = [bold_html(header), escape_html(result.message)]
+        if result.detail and not result.success:
+            prefix_lines.append(escape_html(result.detail))
+        await self._send_pc_status(
+            context,
+            chat_id,
+            prefix_html="\n".join(prefix_lines),
         )
 
     @staticmethod
@@ -1892,6 +2036,22 @@ class VibeBot:
             return
         if data == "menu:cfg":
             await self._send_config_menu(context, chat_id)
+            return
+
+        if data.startswith("pc:"):
+            parts = data.split(":", 2)
+            if len(parts) < 2:
+                return
+            pc_action = parts[1]
+            if pc_action in ("status", "refresh"):
+                await self._send_pc_status(context, chat_id)
+                return
+            if pc_action == "power":
+                await self._send_power_scheme_picker(context, chat_id)
+                return
+            if pc_action == "set" and len(parts) == 3:
+                await self._handle_set_power_scheme(context, chat_id, parts[2])
+                return
             return
 
         if data.startswith("cfg:"):

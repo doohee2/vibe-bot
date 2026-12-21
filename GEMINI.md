@@ -12,6 +12,7 @@ Windows 10 상시 가동 환경에서 아이폰 텔레그램으로 로컬 프로
 - `config.py`: `.env` 로드/검증, `projects.json`·`state.json` 영속 관리, 별칭/경로 파싱, 공용 `ProjectLockManager`
 - `agy_runner.py`: `agy` 비동기 실행, 인자 조립(`AGY_MODE` 등), `-c` 실패 폴백, 원샷 `[새 대화]`, 경과 알림, `taskkill /T /F /PID`, UTF-8/ANSI 정리
 - `git_helper.py`: `create_subprocess_exec`(`shell=False`) 기반 Git 래퍼, 공용 Lock 공유, `status`, `diff` + untracked 표시, 단계별 `add`/`commit`/`push`, `git stash push -u` 되돌리기
+- `sys_helper.py`: `psutil` 기반 CPU/메모리 사용률 조회, LibreHardwareMonitor(`LHM_URL`) JSON 기반 CPU 온도 조회(장애 시 `None` 폴백), `powercfg`(`shell=False`) 기반 Windows 전원 모드 조회·목록·변경
 - `bot.py`: 텔레그램 봇 메인, 보안 필터, 인라인 버튼 UI(이모지 없음), 커밋 메시지 상태 머신, 5분 만료 일회용 확인 토큰, 출력 분할/첨부, 단일 인스턴스 잠금
 - `start_bot.bat`: `.venv` 실행, `RUN_IN_BACKGROUND` 분기, 중복 실행(`exit=2`) 종료, 재시작(`exit=3`) 1초 대기 및 비정상 종료 5초 대기 자동 재시작 루프
 - `start_bot_hidden.vbs`: Windows 창 없는 백그라운드 숨김 실행 런처 (`RUN_IN_BACKGROUND=true` 시 자동 호출)
@@ -48,7 +49,7 @@ python -m venv .venv
 
 ### 2-4. 실행 테스트 및 단위 테스트
 ```powershell
-.\.venv\Scripts\python.exe -m py_compile config.py agy_runner.py git_helper.py bot.py tests\test_core.py
+.\.venv\Scripts\python.exe -m py_compile config.py agy_runner.py git_helper.py sys_helper.py bot.py tests\test_core.py
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 .\start_bot.bat
 ```
@@ -73,6 +74,8 @@ python -m venv .venv
 | `AUTO_RELOAD` | `true` | 핵심 `.py` 파일 또는 `.env` 변경 시 유휴 대기·검증 후 자동 재시작 |
 | `AUTO_RELOAD_INTERVAL_SEC` | `3` | 자동 재시작 파일 변경 감시 주기(초) |
 | `NOTIFY_LIFECYCLE` | `true` | 시작/재시작/종료 및 자동 재시작 보류 시 텔레그램 알림 발송 |
+| `LHM_URL` | `http://localhost:8085/data.json` | LibreHardwareMonitor Remote Web Server JSON 주소 (원격 PC 관리 CPU 온도 조회) |
+| `LHM_TIMEOUT_SEC` | `2.0` | LibreHardwareMonitor HTTP 조회 타임아웃(초) |
 
 - 백그라운드 숨김 실행 중에는 `.\stop_bot.bat`으로 정상 종료(텔레그램 종료 알림 포함)할 수 있습니다.
 - 코드(`.py`)나 `.env` 저장 시 문법/설정 검증에 실패하면 기존 봇을 유지한 채 `[자동 재시작 보류]` 알림만 보냅니다.
@@ -114,7 +117,8 @@ python -m venv .venv
 - `/title <ID> <별칭>` (`/desc` 호환): 등록된 프로젝트 별칭(30자 이내) 설정·수정 (`-` 입력 시 삭제). 프로젝트 상세의 `[별칭 설정]` 버튼이나 `[폴더 스캔]` 등록 직후 `[별칭 입력]` 버튼으로도 설정 가능
 - `/del <ID>`: `projects.json`에서만 제거(실제 로컬 폴더는 삭제하지 않음)
 - `/reload`: 봇 재시작 없이 `projects.json` 다시 읽기
-- `/config`: 토큰을 제외한 현재 적용 설정 조회 + 실행 중 임시 변경 버튼(`[모드 변경]`, `[추론 강도]`, `[타임아웃]`, `[모델 변경]` — `agy models` 실시간 목록 버튼 선택 지원, `[권한 자동승인]`, `[샌드박스]`, `[자동재시작]`, `[알림]`, `[.env 기본값 복원]`)
+- `/config`: 토큰을 제외한 현재 적용 설정 조회 + 실행 중 임시 변경 버튼(`[모드 변경]`, `[추론 강도]`, `[타임아웃]`, `[모델 변경]` — `agy models` 실시간 목록 버튼 선택 지원, `[권한 자동승인]`, `[샌드박스]`, `[자동재시작]`, `[알림]`, `[원격 PC 관리]`, `[.env 기본값 복원]`)
+  - `[원격 PC 관리]`: CPU·메모리 사용률, LibreHardwareMonitor 기반 CPU 온도(미연결 시 폴백 표시) 및 현재 Windows 전원 모드 조회, `[새로고침]`, `[전원 모드 변경]`(`powercfg /list` 동적 목록 + `powercfg /setactive <GUID>`), `[이전 메뉴]` 제공
 - `/set <항목> <값>`: `.env` 파일 수정 없이 메모리상 런타임 설정 임시 변경 (재시작 시 `.env` 원본 값으로 자동 복원)
   - 지원 항목(별칭): `AGY_MODE`(`mode`), `AGY_MODEL`(`model`), `AGY_EFFORT`(`effort`), `AGY_SANDBOX`(`sandbox`), `AGY_SKIP_PERMISSIONS`(`skip`), `DEFAULT_TIMEOUT_SEC`(`timeout`), `PROGRESS_NOTIFY_SEC`(`progress`), `AUTO_RELOAD`(`reload`), `NOTIFY_LIFECYCLE`(`notify`)
   - `/set reset [항목]`: 특정 항목 또는 전체 임시 변경 값을 `.env` 원본 값으로 복원

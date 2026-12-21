@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest.mock import patch
 
@@ -65,6 +67,21 @@ from config import (
     validate_env_file,
 )
 from git_helper import GitHelper, suggest_commit_message
+import sys_helper
+from sys_helper import (
+    PCStatus,
+    PowerScheme,
+    decode_windows_output,
+    extract_lhm_cpu_temperature,
+    get_cpu_temperature,
+    get_pc_status,
+    get_power_schemes,
+    is_valid_guid,
+    parse_active_power_scheme,
+    parse_power_schemes,
+    parse_temperature_value,
+    set_power_scheme,
+)
 
 
 def _make_config(base_dir: Path, **overrides: object) -> AppConfig:
@@ -667,18 +684,23 @@ class LifecycleLoggingAndReloadTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
+            before_interval = os.environ.get("AUTO_RELOAD_INTERVAL_SEC")
             cfg = validate_env_file(base, env_file)
             self.assertTrue(cfg.run_in_background)
             self.assertFalse(cfg.auto_reload)
             self.assertEqual(cfg.auto_reload_interval_sec, 7)
             self.assertTrue(cfg.notify_lifecycle)
             self.assertTrue(cfg.agy_skip_permissions)
-            self.assertNotIn("AUTO_RELOAD_INTERVAL_SEC", os.environ)
+            self.assertEqual(os.environ.get("AUTO_RELOAD_INTERVAL_SEC"), before_interval)
+            self.assertEqual(cfg.lhm_url, "http://localhost:8085/data.json")
+            self.assertEqual(cfg.lhm_timeout_sec, 2.0)
             summary = cfg.safe_summary()
             self.assertIn("RUN_IN_BACKGROUND: true", summary)
             self.assertIn("AUTO_RELOAD: false", summary)
             self.assertIn("NOTIFY_LIFECYCLE: true", summary)
             self.assertIn("AGY_SKIP_PERMISSIONS: true", summary)
+            self.assertIn("LHM_URL: http://localhost:8085/data.json", summary)
+            self.assertIn("LHM_TIMEOUT_SEC: 2.0", summary)
             self.assertNotIn("999:TEST", summary)
 
     def test_file_reload_watcher_detects_and_validates_changes(self) -> None:
@@ -914,6 +936,347 @@ class RuntimeConfigTests(unittest.TestCase):
             for btn in row:
                 self.assertIsNotNone(btn.callback_data)
                 self.assertLessEqual(len(btn.callback_data.encode("utf-8")), 64)
+
+
+class SysHelperAndRemotePCTests(unittest.TestCase):
+    def test_parse_active_and_list_power_schemes_korean_and_english(self) -> None:
+        ko_active = "전원 구성표 GUID: 381B4222-F694-41F0-9685-FF5BB260DF2E  (균형 조정)"
+        parsed_active = parse_active_power_scheme(ko_active)
+        self.assertIsNotNone(parsed_active)
+        assert parsed_active is not None
+        self.assertEqual(parsed_active.guid, "381b4222-f694-41f0-9685-ff5bb260df2e")
+        self.assertEqual(parsed_active.name, "균형 조정")
+        self.assertTrue(parsed_active.is_active)
+
+        ko_list = (
+            "기존 전원 구성표(* 활성)\n"
+            "-----------------------------------\n"
+            "전원 구성표 GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (균형 조정) *\n"
+            "전원 구성표 GUID: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c  (고성능)\n"
+            "전원 구성표 GUID: a1841308-3541-4fab-bc81-f71556f20b4a  (절전 (사용자 지정))\n"
+        )
+        schemes = parse_power_schemes(ko_list)
+        self.assertEqual(len(schemes), 3)
+        self.assertEqual(schemes[0], PowerScheme("381b4222-f694-41f0-9685-ff5bb260df2e", "균형 조정", True))
+        self.assertEqual(schemes[1], PowerScheme("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c", "고성능", False))
+        self.assertEqual(schemes[2], PowerScheme("a1841308-3541-4fab-bc81-f71556f20b4a", "절전 (사용자 지정)", False))
+
+        en_list = (
+            "Existing Power Schemes (* Active)\n"
+            "Power Scheme GUID: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c  (High performance) *\n"
+        )
+        en_schemes = parse_power_schemes(en_list)
+        self.assertEqual(len(en_schemes), 1)
+        self.assertEqual(en_schemes[0].name, "High performance")
+        self.assertTrue(en_schemes[0].is_active)
+
+    def test_decode_windows_output_supports_utf8_and_cp949(self) -> None:
+        sample = "전원 구성표 GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (균형 조정)"
+        self.assertEqual(decode_windows_output(sample.encode("utf-8")), sample)
+        self.assertEqual(decode_windows_output(sample.encode("cp949")), sample)
+
+    def test_pc_status_cpu_temp_extensibility_and_formatting(self) -> None:
+        scheme = PowerScheme("381b4222-f694-41f0-9685-ff5bb260df2e", "균형 조정", True)
+        disconnected = PCStatus(
+            cpu_percent=18.4,
+            memory_percent=52.3,
+            memory_used_gb=8.37,
+            memory_total_gb=16.0,
+            active_power_scheme=scheme,
+        )
+        self.assertIsNone(disconnected.cpu_temp)
+        text_disconnected = disconnected.format_text()
+        self.assertIn("CPU 사용률: 18.4%", text_disconnected)
+        self.assertIn("메모리 사용률: 52.3% (8.37 / 16.00 GB)", text_disconnected)
+        self.assertIn("CPU 온도: 확인 불가 (LHM 미연결)", text_disconnected)
+        self.assertIn("현재 전원 모드: 균형 조정", text_disconnected)
+
+        connected = PCStatus(
+            cpu_percent=18.4,
+            memory_percent=52.3,
+            memory_used_gb=8.37,
+            memory_total_gb=16.0,
+            active_power_scheme=scheme,
+            cpu_temp=46.5,
+        )
+        self.assertIn("CPU 온도: 46.5°C", connected.format_text())
+
+    def test_lhm_recursive_parsing_priority_and_fallback(self) -> None:
+        self.assertEqual(parse_temperature_value("46.5 °C"), 46.5)
+        self.assertEqual(parse_temperature_value("46,5 °C"), 46.5)
+        self.assertEqual(parse_temperature_value("113.0 °F"), 45.0)
+        self.assertIsNone(parse_temperature_value("-"))
+
+        # Intel sample: CPU Package should win over earlier CPU Core #1 and ignore TjMax & GPU
+        intel_tree = {
+            "id": 0,
+            "Text": "Sensor",
+            "Children": [
+                {
+                    "id": 1,
+                    "Text": "DESKTOP-PC",
+                    "ImageURL": "images_icon/computer.png",
+                    "Children": [
+                        {
+                            "id": 2,
+                            "Text": "NVIDIA GeForce RTX 4070",
+                            "ImageURL": "images_icon/nvidia.png",
+                            "Children": [
+                                {
+                                    "id": 3,
+                                    "Text": "Temperatures",
+                                    "ImageURL": "images_icon/temperature.png",
+                                    "Children": [
+                                        {"id": 4, "Text": "GPU Core", "Value": "39.0 °C", "Children": []}
+                                    ],
+                                }
+                            ],
+                        },
+                        {
+                            "id": 10,
+                            "Text": "Intel Core i9-9900K",
+                            "ImageURL": "images_icon/cpu.png",
+                            "Children": [
+                                {
+                                    "id": 11,
+                                    "Text": "Temperatures",
+                                    "ImageURL": "images_icon/temperature.png",
+                                    "Children": [
+                                        {"id": 12, "Text": "CPU Core #1 Distance to TjMax", "Value": "58.0 °C", "Children": []},
+                                        {"id": 13, "Text": "CPU Core #1", "Value": "42.0 °C", "Children": []},
+                                        {"id": 14, "Text": "CPU Package", "Value": "46.5 °C", "Children": []},
+                                    ],
+                                }
+                            ],
+                        },
+                    ],
+                }
+            ],
+        }
+        self.assertEqual(extract_lhm_cpu_temperature(intel_tree), 46.5)
+
+        # AMD sample: Core (Tctl/Tdie) should win over CCD1 (Tdie)
+        amd_tree = {
+            "Text": "Sensor",
+            "Children": [
+                {
+                    "Text": "AMD Ryzen 7 7800X3D",
+                    "ImageURL": "images_icon/cpu.png",
+                    "Children": [
+                        {
+                            "Text": "Temperatures",
+                            "ImageURL": "images_icon/temperature.png",
+                            "Children": [
+                                {"Text": "CCD1 (Tdie)", "Value": "49.2 °C", "Children": []},
+                                {"Text": "Core (Tctl/Tdie)", "Value": "52.8 °C", "Children": []},
+                            ],
+                        }
+                    ],
+                }
+            ],
+        }
+        self.assertEqual(extract_lhm_cpu_temperature(amd_tree), 52.8)
+
+        # Fallback sample: no CPU Package or Tctl/Tdie -> first CPU core temp wins
+        core_only_tree = {
+            "Text": "Sensor",
+            "Children": [
+                {
+                    "Text": "Intel Core i5",
+                    "ImageURL": "images_icon/cpu.png",
+                    "Children": [
+                        {
+                            "Text": "Temperatures",
+                            "ImageURL": "images_icon/temperature.png",
+                            "Children": [
+                                {"Text": "CPU Core #1", "Value": "41.3 °C", "Children": []},
+                                {"Text": "CPU Core #2", "Value": "44.0 °C", "Children": []},
+                            ],
+                        }
+                    ],
+                }
+            ],
+        }
+        self.assertEqual(extract_lhm_cpu_temperature(core_only_tree), 41.3)
+
+        # GPU-only sample -> returns None
+        gpu_only_tree = {
+            "Text": "Sensor",
+            "Children": [
+                {
+                    "Text": "NVIDIA GeForce",
+                    "ImageURL": "images_icon/nvidia.png",
+                    "Children": [
+                        {
+                            "Text": "Temperatures",
+                            "ImageURL": "images_icon/temperature.png",
+                            "Children": [{"Text": "GPU Core", "Value": "40.0 °C", "Children": []}],
+                        }
+                    ],
+                }
+            ],
+        }
+        self.assertIsNone(extract_lhm_cpu_temperature(gpu_only_tree))
+
+    def test_lhm_connection_failure_graceful_fallback(self) -> None:
+        with patch.object(
+            sys_helper.urllib.request,
+            "urlopen",
+            side_effect=urllib.error.URLError("Connection refused"),
+        ):
+            temp = asyncio.run(get_cpu_temperature("http://localhost:8085/data.json", timeout_sec=0.5))
+            self.assertIsNone(temp)
+
+        async def fake_run_powercfg(*args: str, **kwargs: object) -> tuple[int, str, str]:
+            if args == ("/getactivescheme",):
+                return 0, "전원 구성표 GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (균형 조정)", ""
+            return 1, "", "err"
+
+        with (
+            patch.object(sys_helper, "_read_cpu_and_memory_sync", return_value=(12.5, 44.0, 7.04, 16.0)),
+            patch.object(sys_helper, "_run_powercfg", side_effect=fake_run_powercfg),
+            patch.object(sys_helper.urllib.request, "urlopen", side_effect=TimeoutError("timed out")),
+        ):
+            status = asyncio.run(get_pc_status(lhm_url="http://localhost:8085/data.json", lhm_timeout_sec=0.5))
+            self.assertEqual(status.cpu_percent, 12.5)
+            self.assertEqual(status.memory_percent, 44.0)
+            self.assertIsNone(status.cpu_temp)
+            self.assertIsNotNone(status.active_power_scheme)
+            assert status.active_power_scheme is not None
+            self.assertEqual(status.active_power_scheme.name, "균형 조정")
+            self.assertIn("CPU 온도: 확인 불가 (LHM 미연결)", status.format_text())
+
+    def test_lhm_config_validation_and_custom_values(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            env_file = base / ".env"
+            env_file.write_text(
+                "\n".join(
+                    [
+                        "TELEGRAM_BOT_TOKEN=999:SECRET",
+                        "TELEGRAM_ALLOWED_CHAT_ID=42",
+                        "LHM_URL=http://127.0.0.1:8086/data.json",
+                        "LHM_TIMEOUT_SEC=3.5",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            cfg = validate_env_file(base, env_file)
+            self.assertEqual(cfg.lhm_url, "http://127.0.0.1:8086/data.json")
+            self.assertEqual(cfg.lhm_timeout_sec, 3.5)
+            summary = cfg.safe_summary()
+            self.assertIn("LHM_URL: http://127.0.0.1:8086/data.json", summary)
+            self.assertIn("LHM_TIMEOUT_SEC: 3.5", summary)
+            self.assertNotIn("999:SECRET", summary)
+
+            env_file.write_text(
+                "TELEGRAM_BOT_TOKEN=999:SECRET\nTELEGRAM_ALLOWED_CHAT_ID=42\nLHM_URL=ftp://bad\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                validate_env_file(base, env_file)
+
+    def test_get_pc_status_and_power_scheme_actions_mocked(self) -> None:
+        self.assertTrue(is_valid_guid("381b4222-f694-41f0-9685-ff5bb260df2e"))
+        self.assertFalse(is_valid_guid("not-a-guid; rm -rf /"))
+
+        async def fake_run_powercfg(*args: str, **kwargs: object) -> tuple[int, str, str]:
+            if args == ("/getactivescheme",):
+                return 0, "전원 구성표 GUID: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c  (고성능)", ""
+            if args == ("/list",):
+                return (
+                    0,
+                    "전원 구성표 GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (균형 조정)\n"
+                    "전원 구성표 GUID: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c  (고성능) *",
+                    "",
+                )
+            if args == ("/setactive", "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"):
+                return 0, "", ""
+            return 5, "", "액세스가 거부되었습니다."
+
+        sample_lhm = {
+            "Text": "Sensor",
+            "Children": [
+                {
+                    "Text": "Intel Core i9",
+                    "ImageURL": "images_icon/cpu.png",
+                    "Children": [
+                        {
+                            "Text": "Temperatures",
+                            "ImageURL": "images_icon/temperature.png",
+                            "Children": [
+                                {"Text": "CPU Package", "Value": "46.5 °C", "Children": []}
+                            ],
+                        }
+                    ],
+                }
+            ],
+        }
+
+        class _FakeResponse:
+            def __enter__(self) -> "_FakeResponse":
+                return self
+
+            def __exit__(self, *exc: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return json.dumps(sample_lhm).encode("utf-8")
+
+        with (
+            patch.object(sys_helper, "_read_cpu_and_memory_sync", return_value=(25.0, 50.0, 8.0, 16.0)),
+            patch.object(sys_helper, "_run_powercfg", side_effect=fake_run_powercfg),
+            patch.object(sys_helper.urllib.request, "urlopen", return_value=_FakeResponse()),
+        ):
+            status = asyncio.run(get_pc_status())
+            self.assertEqual(status.cpu_percent, 25.0)
+            self.assertEqual(status.memory_percent, 50.0)
+            self.assertEqual(status.cpu_temp, 46.5)
+            self.assertIn("CPU 온도: 46.5°C", status.format_text())
+            self.assertIsNotNone(status.active_power_scheme)
+            assert status.active_power_scheme is not None
+            self.assertEqual(status.active_power_scheme.name, "고성능")
+
+            schemes, err = asyncio.run(get_power_schemes())
+            self.assertEqual(err, "")
+            self.assertEqual(len(schemes), 2)
+
+            ok = asyncio.run(set_power_scheme("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"))
+            self.assertTrue(ok.success)
+            self.assertIn("고성능", ok.message)
+
+            denied = asyncio.run(set_power_scheme("381b4222-f694-41f0-9685-ff5bb260df2e"))
+            self.assertFalse(denied.success)
+            self.assertIn("관리자 권한", denied.message)
+
+            bad = asyncio.run(set_power_scheme("invalid"))
+            self.assertFalse(bad.success)
+            self.assertIn("유효하지 않은", bad.message)
+
+    def test_remote_pc_keyboards_labels_and_callback_limits(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vb = VibeBot(_make_config(Path(tmp)))
+            cfg_kb = vb._build_config_keyboard()
+            self.assertEqual(cfg_kb.inline_keyboard[0][0].text, "원격 PC 관리")
+            cfg_labels = [btn.text for row in cfg_kb.inline_keyboard for btn in row]
+            self.assertIn("원격 PC 관리", cfg_labels)
+
+            pc_kb = VibeBot._build_pc_status_keyboard()
+            pc_labels = [btn.text for row in pc_kb.inline_keyboard for btn in row]
+            self.assertEqual(pc_labels, ["새로고침", "전원 모드 변경", "이전 메뉴"])
+
+            schemes = [
+                PowerScheme("381b4222-f694-41f0-9685-ff5bb260df2e", "균형 조정", True),
+                PowerScheme("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c", "고성능", False),
+            ]
+            pwr_kb = VibeBot._build_power_scheme_keyboard(schemes)
+            self.assertEqual(pwr_kb.inline_keyboard[0][0].text, "[현재] 균형 조정")
+            self.assertEqual(pwr_kb.inline_keyboard[1][0].text, "고성능")
+            for kb in (cfg_kb, pc_kb, pwr_kb):
+                for row in kb.inline_keyboard:
+                    for btn in row:
+                        self.assertIsNotNone(btn.callback_data)
+                        self.assertLessEqual(len(btn.callback_data.encode("utf-8")), 64)
 
 
 if __name__ == "__main__":
