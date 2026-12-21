@@ -579,7 +579,7 @@ class VibeBot:
                     InlineKeyboardButton("전원 모드 변경", callback_data=make_callback_data("pc", "power")),
                 ],
                 [
-                    InlineKeyboardButton("이전 메뉴", callback_data=make_callback_data("menu", "list")),
+                    InlineKeyboardButton("프로젝트 목록", callback_data=make_callback_data("menu", "list")),
                 ],
             ]
         )

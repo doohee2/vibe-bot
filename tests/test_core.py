@@ -1691,7 +1691,7 @@ class SysHelperAndRemotePCTests(unittest.TestCase):
 
             pc_kb = VibeBot._build_pc_status_keyboard()
             pc_labels = [btn.text for row in pc_kb.inline_keyboard for btn in row]
-            self.assertEqual(pc_labels, ["새로고침", "전원 모드 변경", "이전 메뉴"])
+            self.assertEqual(pc_labels, ["새로고침", "전원 모드 변경", "프로젝트 목록"])
             self.assertEqual(
                 pc_kb.inline_keyboard[-1][0].callback_data,
                 make_callback_data("menu", "list"),
