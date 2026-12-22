@@ -49,7 +49,7 @@ from config import (
     split_projects_for_display,
     validate_env_file,
 )
-from git_helper import GitHelper, suggest_commit_message
+from git_helper import GitHelper, GitRemoteStatus, suggest_commit_message
 from sys_helper import (
     PCStatus,
     PowerScheme,
@@ -1117,10 +1117,11 @@ class VibeBot:
                     InlineKeyboardButton("Diff 보기", callback_data=make_callback_data("act:diff", alias)),
                 ],
                 [
+                    InlineKeyboardButton("원격 확인 / Pull", callback_data=make_callback_data("act:remote", alias)),
                     InlineKeyboardButton(new_label, callback_data=make_callback_data("act:new", alias)),
-                    InlineKeyboardButton("별칭 설정", callback_data=make_callback_data("act:title", alias)),
                 ],
                 [
+                    InlineKeyboardButton("별칭 설정", callback_data=make_callback_data("act:title", alias)),
                     InlineKeyboardButton("프로젝트 목록", callback_data=make_callback_data("menu", "list")),
                 ],
             ]
@@ -1719,6 +1720,184 @@ class VibeBot:
             plain_text,
             html_text=html_text,
             filename_prefix=f"confirm_revert_{entry.alias}",
+            reply_markup=markup,
+        )
+
+    @staticmethod
+    def _format_remote_status_messages(
+        entry: ProjectEntry, remote: GitRemoteStatus
+    ) -> tuple[str, str]:
+        plain_lines = [
+            format_project_banner(entry),
+            "[원격 저장소 상태]",
+        ]
+        html_lines = [
+            format_project_banner_html(entry),
+            bold_html("[원격 저장소 상태]"),
+        ]
+
+        if not remote.is_repo:
+            err = remote.error or "Git 저장소가 아닙니다."
+            plain_lines.append(err)
+            html_lines.append(escape_html(err))
+            return "\n".join(plain_lines), "\n".join(html_lines)
+
+        branch_label = remote.branch or "(unknown)"
+        upstream_label = remote.upstream or "(미설정)"
+        worktree_label = "깨끗함" if remote.is_clean else "미커밋 변경 있음"
+        plain_lines.extend(
+            [
+                f"브랜치: {branch_label} (원격: {upstream_label})",
+                f"작업 트리: {worktree_label}",
+            ]
+        )
+        html_lines.extend(
+            [
+                f"브랜치: {bold_html(branch_label)} (원격: {escape_html(upstream_label)})",
+                f"작업 트리: {escape_html(worktree_label)}",
+            ]
+        )
+
+        if remote.error:
+            plain_lines.extend(["", remote.error])
+            html_lines.extend(["", escape_html(remote.error)])
+            return "\n".join(plain_lines), "\n".join(html_lines)
+
+        summary_line = remote.sync_summary()
+        plain_lines.append(f"동기화: {summary_line}")
+        html_lines.append(f"동기화: {bold_html(summary_line)}")
+
+        if remote.incoming_commits:
+            shown = len(remote.incoming_commits)
+            commit_header = f"원격 새 커밋 ({remote.behind}건 중 최근 {shown}건):" if remote.behind > shown else f"원격 새 커밋 ({remote.behind}건):"
+            plain_lines.extend(["", commit_header])
+            html_lines.extend(["", bold_html(commit_header)])
+            for line in remote.incoming_commits:
+                plain_lines.append(f"- {line}")
+                html_lines.append(f"- {escape_html(line)}")
+            if remote.behind > shown:
+                extra = f"... 외 {remote.behind - shown}건"
+                plain_lines.append(extra)
+                html_lines.append(escape_html(extra))
+
+        if remote.can_fast_forward_pull:
+            guide = "5분 내에 [Pull 실행]을 누르면 git pull --ff-only로 원격 변경 사항을 반영합니다."
+            plain_lines.extend(["", guide])
+            html_lines.extend(["", escape_html(guide)])
+        elif remote.behind > 0 and not remote.is_clean and not remote.is_diverged:
+            guide = (
+                "로컬에 커밋되지 않은 변경 사항이 있어 자동 Pull을 보류했습니다.\n"
+                "[Commit & Push] 또는 [변경 취소]로 정리한 뒤 다시 [원격 확인 / Pull]을 눌러 주세요."
+            )
+            plain_lines.extend(["", guide])
+            html_lines.extend(["", escape_html(guide)])
+        elif remote.is_diverged:
+            guide = (
+                "충돌 방지를 위해 분기된 브랜치는 자동 Pull을 실행하지 않습니다.\n"
+                "로컬 PC에서 직접 merge 또는 rebase 후 다시 확인하세요."
+            )
+            plain_lines.extend(["", guide])
+            html_lines.extend(["", escape_html(guide)])
+
+        return "\n".join(plain_lines), "\n".join(html_lines)
+
+    async def _send_remote_status(
+        self,
+        context: ContextTypes.DEFAULT_TYPE,
+        chat_id: int,
+        entry: ProjectEntry,
+    ) -> None:
+        try:
+            await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+        except Exception:
+            pass
+
+        try:
+            remote = await self.git.check_remote_status(entry.path)
+        except ProjectBusyError as exc:
+            await self._send_message(
+                context.bot,
+                chat_id,
+                f"{format_project_banner_html(entry)}\n{escape_html(str(exc))}",
+                is_html=True,
+            )
+            return
+        except Exception as exc:
+            logger.exception("Unexpected error during remote git status check")
+            await self._send_message(
+                context.bot,
+                chat_id,
+                f"{format_project_banner_html(entry)}\n원격 상태 확인 중 오류: {escape_html(str(exc))}",
+                is_html=True,
+            )
+            return
+
+        logger.info(
+            "[GIT REMOTE] proj=%s branch=%s upstream=%s ahead=%d behind=%d clean=%s err=%s",
+            entry.alias,
+            remote.branch,
+            remote.upstream,
+            remote.ahead,
+            remote.behind,
+            remote.is_clean,
+            format_log_preview(remote.error, max_len=120) if remote.error else "",
+        )
+
+        plain_text, html_text = self._format_remote_status_messages(entry, remote)
+        if remote.can_fast_forward_pull:
+            token = self.tokens.create({"kind": "confirm_pull", "alias": entry.alias})
+            markup = InlineKeyboardMarkup(
+                [
+                    self._build_project_banner_row(entry),
+                    [
+                        InlineKeyboardButton(
+                            "Pull 실행", callback_data=make_callback_data("cfm:ok", token)
+                        ),
+                        InlineKeyboardButton(
+                            "취소", callback_data=make_callback_data("cfm:no", token)
+                        ),
+                    ],
+                ]
+            )
+        elif remote.behind > 0 and not remote.is_clean and not remote.is_diverged:
+            alias = entry.alias
+            markup = InlineKeyboardMarkup(
+                [
+                    self._build_project_banner_row(entry),
+                    [
+                        InlineKeyboardButton(
+                            "Diff 보기", callback_data=make_callback_data("act:diff", alias)
+                        ),
+                        InlineKeyboardButton(
+                            "원격 다시 확인", callback_data=make_callback_data("act:remote", alias)
+                        ),
+                    ],
+                    [
+                        InlineKeyboardButton(
+                            "Commit & Push", callback_data=make_callback_data("act:push", alias)
+                        ),
+                        InlineKeyboardButton(
+                            "변경 취소", callback_data=make_callback_data("act:rev", alias)
+                        ),
+                    ],
+                    [
+                        InlineKeyboardButton(
+                            "프로젝트 목록", callback_data=make_callback_data("menu", "list")
+                        ),
+                    ],
+                ]
+            )
+        else:
+            markup = self._build_project_keyboard(
+                entry, self.state.is_new_session_armed(entry.alias)
+            )
+
+        await self._send_long_text(
+            context,
+            chat_id,
+            plain_text,
+            html_text=html_text,
+            filename_prefix=f"remote_{entry.alias}",
             reply_markup=markup,
         )
 
@@ -2401,6 +2580,19 @@ class VibeBot:
             if action == "status":
                 await self._send_project_detail(context, chat_id, entry)
                 return
+            if action == "remote":
+                if self.lock_manager.is_busy(entry.path):
+                    await self._send_message(
+                        context.bot,
+                        chat_id,
+                        f"{format_project_banner_html(entry)}\n작업이 실행 중입니다. 완료 후 시도하세요.",
+                        is_html=True,
+                    )
+                    return
+                context.application.create_task(
+                    self._send_remote_status(context, chat_id, entry)
+                )
+                return
             if action == "diff":
                 detail = await self.git.get_diff_detail(entry.path)
                 await self._send_long_text(
@@ -2575,7 +2767,12 @@ class VibeBot:
 
             entry = self.projects.get(str(payload.get("alias", "")))
             if decision == "no":
-                label = "Commit & Push" if kind == "confirm_push" else "변경 취소"
+                label_map = {
+                    "confirm_push": "Commit & Push",
+                    "confirm_pull": "Pull",
+                    "confirm_revert": "변경 취소",
+                }
+                label = label_map.get(str(kind), "요청")
                 prefix = f"{format_project_banner_html(entry)}\n" if entry else ""
                 await self._send_message(
                     context.bot,
@@ -2631,6 +2828,20 @@ class VibeBot:
                         entry.alias,
                         res.success,
                         format_log_preview(commit_msg, max_len=120),
+                    )
+                elif kind == "confirm_pull":
+                    try:
+                        await context.bot.send_chat_action(
+                            chat_id=chat_id, action=ChatAction.TYPING
+                        )
+                    except Exception:
+                        pass
+                    res = await self.git.pull_ff_only(entry.path)
+                    logger.info(
+                        "[GIT PULL] proj=%s success=%s msg=%s",
+                        entry.alias,
+                        res.success,
+                        format_log_preview(res.message, max_len=120),
                     )
                 else:
                     res = await self.git.revert_changes(entry.path)

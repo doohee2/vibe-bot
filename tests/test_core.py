@@ -66,7 +66,7 @@ from config import (
     validate_alias,
     validate_env_file,
 )
-from git_helper import GitHelper, suggest_commit_message
+from git_helper import GitHelper, GitRemoteStatus, _format_fetch_error, suggest_commit_message
 import sys_helper
 from sys_helper import (
     BatteryStatus,
@@ -814,6 +814,182 @@ class GitHelperTempRepoTests(unittest.TestCase):
             self.assertIn("vibe-bot-revert-", rev.message)
             self.assertFalse((repo / "new_file.txt").exists())
             self.assertEqual((repo / "app.py").read_text(encoding="utf-8"), "print('v1')\n")
+
+    def test_remote_status_and_ff_only_pull_lifecycle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bare_remote = root / "remote.git"
+            bare_remote.mkdir()
+            self._git(bare_remote, "init", "--bare")
+
+            local_a = root / "local_a"
+            local_a.mkdir()
+            self._git(local_a, "init")
+            self._git(local_a, "config", "user.email", "test@example.com")
+            self._git(local_a, "config", "user.name", "Test User")
+            (local_a / "app.py").write_text("v1\n", encoding="utf-8")
+            self._git(local_a, "add", "app.py")
+            self._git(local_a, "commit", "-m", "init commit")
+
+            lock_mgr = ProjectLockManager()
+            git = GitHelper(lock_mgr)
+
+            # 1) Without upstream branch
+            no_up = asyncio.run(git.check_remote_status(local_a))
+            self.assertTrue(no_up.is_repo)
+            self.assertFalse(no_up.has_upstream)
+            self.assertFalse(no_up.can_fast_forward_pull)
+            self.assertIn("upstream", no_up.error)
+
+            # Connect bare remote and push initial commit with upstream
+            self._git(local_a, "remote", "add", "origin", str(bare_remote))
+            branch_name = subprocess.run(
+                ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+                cwd=local_a,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            self._git(local_a, "push", "-u", "origin", branch_name)
+
+            # 2) Up-to-date remote
+            up_to_date = asyncio.run(git.check_remote_status(local_a))
+            self.assertEqual(up_to_date.error, "")
+            self.assertEqual(up_to_date.ahead, 0)
+            self.assertEqual(up_to_date.behind, 0)
+            self.assertFalse(up_to_date.can_fast_forward_pull)
+            noop_pull = asyncio.run(git.pull_ff_only(local_a))
+            self.assertTrue(noop_pull.success)
+            self.assertIn("이미 최신 상태", noop_pull.message)
+
+            # Clone into local_b and push two commits to remote
+            local_b = root / "local_b"
+            self._git(root, "clone", str(bare_remote), str(local_b))
+            self._git(local_b, "config", "user.email", "other@example.com")
+            self._git(local_b, "config", "user.name", "Other User")
+            (local_b / "app.py").write_text("v2\n", encoding="utf-8")
+            self._git(local_b, "add", "app.py")
+            self._git(local_b, "commit", "-m", "feat: remote update 1")
+            (local_b / "extra.txt").write_text("hello remote\n", encoding="utf-8")
+            self._git(local_b, "add", "extra.txt")
+            self._git(local_b, "commit", "-m", "feat: remote update 2")
+            self._git(local_b, "push", "origin", branch_name)
+
+            # 3) Clean local_a sees 2 incoming commits and can fast-forward pull
+            behind_clean = asyncio.run(git.check_remote_status(local_a))
+            self.assertEqual(behind_clean.ahead, 0)
+            self.assertEqual(behind_clean.behind, 2)
+            self.assertTrue(behind_clean.is_clean)
+            self.assertTrue(behind_clean.can_fast_forward_pull)
+            self.assertEqual(len(behind_clean.incoming_commits), 2)
+            self.assertTrue(any("remote update 2" in c for c in behind_clean.incoming_commits))
+
+            # 4) Dirty working tree blocks pull safely
+            (local_a / "dirty.txt").write_text("uncommitted\n", encoding="utf-8")
+            behind_dirty = asyncio.run(git.check_remote_status(local_a))
+            self.assertFalse(behind_dirty.is_clean)
+            self.assertFalse(behind_dirty.can_fast_forward_pull)
+            dirty_pull = asyncio.run(git.pull_ff_only(local_a))
+            self.assertFalse(dirty_pull.success)
+            self.assertIn("커밋되지 않은 변경", dirty_pull.message)
+            self.assertTrue((local_a / "dirty.txt").exists())
+
+            # Clean untracked file and execute ff-only pull
+            (local_a / "dirty.txt").unlink()
+            pulled = asyncio.run(git.pull_ff_only(local_a))
+            self.assertTrue(pulled.success)
+            self.assertIn("2건 반영", pulled.message)
+            self.assertEqual((local_a / "app.py").read_text(encoding="utf-8"), "v2\n")
+            self.assertEqual((local_a / "extra.txt").read_text(encoding="utf-8"), "hello remote\n")
+
+            # 5) Diverged branches (1 local commit + 1 remote commit) block ff-only pull
+            (local_a / "local_only.txt").write_text("local\n", encoding="utf-8")
+            self._git(local_a, "add", "local_only.txt")
+            self._git(local_a, "commit", "-m", "feat: local commit")
+
+            (local_b / "remote_only.txt").write_text("remote\n", encoding="utf-8")
+            self._git(local_b, "add", "remote_only.txt")
+            self._git(local_b, "commit", "-m", "feat: remote diverging commit")
+            self._git(local_b, "push", "origin", branch_name)
+
+            diverged = asyncio.run(git.check_remote_status(local_a))
+            self.assertEqual(diverged.ahead, 1)
+            self.assertEqual(diverged.behind, 1)
+            self.assertTrue(diverged.is_diverged)
+            self.assertFalse(diverged.can_fast_forward_pull)
+            div_pull = asyncio.run(git.pull_ff_only(local_a))
+            self.assertFalse(div_pull.success)
+            self.assertIn("분기되어", div_pull.message)
+
+            # 6) Busy lock blocks both remote status check and pull
+            async def test_busy_blocks_remote() -> None:
+                async with lock_mgr.get_lock(local_a):
+                    with self.assertRaises(ProjectBusyError):
+                        await git.check_remote_status(local_a)
+                    with self.assertRaises(ProjectBusyError):
+                        await git.pull_ff_only(local_a)
+
+            asyncio.run(test_busy_blocks_remote())
+
+    def test_remote_status_ui_formatting_and_project_keyboard(self) -> None:
+        entry = ProjectEntry(
+            alias="vibe-bot",
+            name="vibe-bot",
+            path=r"C:\dev\vibe-bot",
+            title="바이브 봇",
+        )
+        kb = VibeBot._build_project_keyboard(entry, new_armed=False)
+        labels = [btn.text for row in kb.inline_keyboard for btn in row]
+        callbacks = [btn.callback_data for row in kb.inline_keyboard for btn in row]
+        self.assertIn("원격 확인 / Pull", labels)
+        self.assertIn("act:remote:vibe-bot", callbacks)
+        for cb in callbacks:
+            self.assertIsNotNone(cb)
+            self.assertLessEqual(len(cb.encode("utf-8")), 64)
+
+        ff_status = GitRemoteStatus(
+            is_repo=True,
+            branch="main",
+            upstream="origin/main",
+            ahead=0,
+            behind=2,
+            is_clean=True,
+            incoming_commits=["abc1234 feat: A", "def5678 fix: B"],
+        )
+        plain, html_out = VibeBot._format_remote_status_messages(entry, ff_status)
+        self.assertIn("Fast-Forward Pull 가능", plain)
+        self.assertIn("<b>[원격 저장소 상태]</b>", html_out)
+        self.assertIn("abc1234 feat: A", html_out)
+        self.assertIn("[Pull 실행]", html_out)
+
+        dirty_status = GitRemoteStatus(
+            is_repo=True,
+            branch="main",
+            upstream="origin/main",
+            ahead=0,
+            behind=1,
+            is_clean=False,
+            incoming_commits=["abc1234 feat: A"],
+        )
+        _, dirty_html = VibeBot._format_remote_status_messages(entry, dirty_status)
+        self.assertIn("자동 Pull을 보류했습니다", dirty_html)
+
+        div_status = GitRemoteStatus(
+            is_repo=True,
+            branch="main",
+            upstream="origin/main",
+            ahead=1,
+            behind=2,
+            is_clean=True,
+            incoming_commits=["abc1234 feat: A"],
+        )
+        _, div_html = VibeBot._format_remote_status_messages(entry, div_status)
+        self.assertIn("분기된 브랜치는 자동 Pull을 실행하지 않습니다", div_html)
+
+        auth_err = _format_fetch_error("fatal: could not read Username for 'https://github.com': terminal prompts disabled", "")
+        self.assertIn("자격 증명", auth_err)
+        net_err = _format_fetch_error("fatal: unable to access 'https://github.com/x/y.git/': Could not resolve host: github.com", "")
+        self.assertIn("연결할 수 없습니다", net_err)
 
 
 class RuntimeConfigTests(unittest.TestCase):

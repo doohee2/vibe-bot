@@ -11,7 +11,7 @@ Windows 10 상시 가동 환경에서 아이폰 텔레그램으로 로컬 프로
 - `state.json`: 마지막 선택 프로젝트 및 원샷 `[새 대화]` 상태(Git 제외)
 - `config.py`: `.env` 로드/검증, `projects.json`·`state.json` 영속 관리, 별칭/경로 파싱, 공용 `ProjectLockManager`
 - `agy_runner.py`: `agy` 비동기 실행, 인자 조립(`AGY_MODE` 등), `-c` 실패 폴백, 원샷 `[새 대화]`, 경과 알림, `taskkill /T /F /PID`, UTF-8/ANSI 정리
-- `git_helper.py`: `create_subprocess_exec`(`shell=False`) 기반 Git 래퍼, 공용 Lock 공유, `status`, `diff` + untracked 표시, 단계별 `add`/`commit`/`push`, `git stash push -u` 되돌리기
+- `git_helper.py`: `create_subprocess_exec`(`shell=False`) 기반 Git 래퍼, 공용 Lock 공유, `status`, `diff` + untracked 표시, 원격 추적 상태 조회(`git fetch --prune` + `ahead/behind` + 원격 커밋 미리보기) 및 안전 `git pull --ff-only`, 단계별 `add`/`commit`/`push`, `git stash push -u` 되돌리기
 - `sys_helper.py`: `psutil` 기반 CPU/메모리 사용률·배터리 상태(감지 시 표시) 조회, LibreHardwareMonitor(`LHM_URL`) JSON 기반 CPU(사용률·클럭·온도·전력)·GPU(사용률·클럭·온도·전력)·전력/배터리(잔량·충전/방전 전력) 상세 센서 조회(장애 시 `None` 폴백), `powercfg`(`shell=False`) 기반 Windows 전원 모드 조회·목록·변경
 - `bot.py`: 텔레그램 봇 메인, 보안 필터, 인라인 버튼 UI(이모지 없음), 커밋 메시지 상태 머신, 5분 만료 일회용 확인 토큰, 출력 분할/첨부, 단일 인스턴스 잠금
 - `start_bot.bat`: `.venv` 실행, `RUN_IN_BACKGROUND` 분기, 중복 실행(`exit=2`) 종료, 재시작(`exit=3`) 1초 대기 및 비정상 종료 5초 대기 자동 재시작 루프
@@ -101,6 +101,7 @@ python -m venv .venv
 ## 5. Git 안전장치 및 `git stash` 복구 방법
 
 - `[변경 취소]` 버튼은 `git checkout -- .` 대신 **`git stash push -u -m "vibe-bot-revert-YYYYMMDD-HHMMSS"`**를 실행합니다.
+- 프로젝트 상태 화면의 **`[원격 확인 / Pull]`** 버튼은 `git fetch --prune`으로 원격 추적 브랜치의 `ahead/behind` 및 새 커밋 목록을 조회하고, 로컬 작업 트리가 깨끗하며 분기되지 않은 경우에만 5분 만료 일회용 확인 버튼을 거쳐 **`git pull --ff-only`**를 실행합니다(로컬 미커밋 변경이나 분기 시 충돌 방지를 위해 자동 Pull을 차단).
 - 추적 파일뿐 아니라 새로 생성된(untracked) 파일도 안전하게 보관되며, `.gitignore`된 `.env` 등은 건드리지 않습니다.
 - 실수로 되돌린 경우 해당 프로젝트 폴더에서 아래 명령으로 복구할 수 있습니다.
   ```powershell
