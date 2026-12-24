@@ -520,6 +520,17 @@ class FormattingAndTokenTests(unittest.TestCase):
         self.assertIsNone(payload3)
         self.assertIn("만료", err3 or "")
 
+        # Per-token custom TTL (e.g. long-running stop token > 5 min)
+        tok_long = store.create({"kind": "stop", "alias": "app"}, now=100.0, ttl_sec=960)
+        payload4, err4 = store.consume(tok_long, now=600.0)
+        self.assertIsNone(err4)
+        self.assertEqual(payload4, {"kind": "stop", "alias": "app"})
+
+        tok_long_exp = store.create({"kind": "stop", "alias": "app"}, now=100.0, ttl_sec=960)
+        payload5, err5 = store.consume(tok_long_exp, now=1061.0)
+        self.assertIsNone(payload5)
+        self.assertIn("만료", err5 or "")
+
     def test_chat_state_transitions_and_cancel(self) -> None:
         sm = ChatStateManager()
         self.assertEqual(sm.get(), (ChatStateManager.IDLE, None))
@@ -814,6 +825,15 @@ class GitHelperTempRepoTests(unittest.TestCase):
             self.assertIn("vibe-bot-revert-", rev.message)
             self.assertFalse((repo / "new_file.txt").exists())
             self.assertEqual((repo / "app.py").read_text(encoding="utf-8"), "print('v1')\n")
+
+    def test_missing_directory_reports_folder_not_found(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "deleted-project"
+            git = GitHelper(ProjectLockManager())
+            summary = asyncio.run(git.get_project_summary(missing))
+            self.assertFalse(summary.is_repo)
+            self.assertIn("프로젝트 폴더를 찾을 수 없습니다", summary.error)
+            self.assertNotIn("git 실행 파일", summary.error)
 
     def test_remote_status_and_ff_only_pull_lifecycle(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

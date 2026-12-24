@@ -28,6 +28,7 @@ if %WAIT_COUNT% geq 10 (
         echo [vibe-bot] Running taskkill /T /F /PID %%P
         taskkill /T /F /PID %%P
     )
+    ping -n 3 127.0.0.1 >nul
     if exist "vibe-bot.stop" del /q "vibe-bot.stop"
     exit /b 0
 )

@@ -150,6 +150,9 @@ class GitHelper:
         self.lock_manager = lock_manager
 
     async def _run_git(self, project_path: str | Path, *args: str, timeout_sec: float = 60) -> tuple[int, str, str]:
+        target_dir = Path(project_path)
+        if not target_dir.is_dir():
+            return 127, "", f"프로젝트 폴더를 찾을 수 없습니다: {target_dir}"
         env = os.environ.copy()
         env["GIT_TERMINAL_PROMPT"] = "0"
         try:
@@ -158,7 +161,7 @@ class GitHelper:
                 "-c",
                 "core.quotepath=false",
                 *args,
-                cwd=str(project_path),
+                cwd=str(target_dir),
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
