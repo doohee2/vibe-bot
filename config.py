@@ -8,7 +8,7 @@ import json
 import os
 import re
 from dataclasses import dataclass, replace
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Callable, Iterable
 
 from dotenv import dotenv_values, load_dotenv
@@ -511,6 +511,8 @@ class ProjectEntry:
 
     @property
     def folder_name(self) -> str:
+        if "\\" in self.path:
+            return PureWindowsPath(self.path).name or self.name or self.alias
         return Path(self.path).name or self.name or self.alias
 
     @property
@@ -537,7 +539,7 @@ def validate_alias(alias: str) -> str:
     cleaned = alias.strip()
     if not ALIAS_RE.match(cleaned):
         raise ValueError(
-            "별칭은 영문, 숫자, 하이픈(-), 밑줄(_)만 사용할 수 있으며 1~24자여야 합니다."
+            "ID는 영문, 숫자, 하이픈(-), 밑줄(_)만 사용할 수 있으며 1~24자여야 합니다."
         )
     return cleaned
 
@@ -756,7 +758,7 @@ class ProjectStore:
                 removed = self._projects.pop(idx)
                 self.save()
                 return removed
-        raise ValueError(f"등록되지 않은 별칭입니다: {alias}")
+        raise ValueError(f"등록되지 않은 ID입니다: {alias}")
 
     def toggle_scanned_folder(self, folder_path: str | Path) -> tuple[bool, ProjectEntry]:
         """Register folder if unregistered, or unregister if already registered.

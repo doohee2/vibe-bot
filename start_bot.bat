@@ -54,6 +54,13 @@ if "%EXIT_CODE%"=="2" (
     goto :eof
 )
 
+if exist "vibe-bot.stop" (
+    del /q "vibe-bot.stop" >nul 2>&1
+    echo [%date% %time%] Stop signal detected after exit [exit=%EXIT_CODE%]. Stopping launcher.
+    >>"%LAUNCHER_LOG%" echo [%date% %time%] Stop signal detected after exit [exit=%EXIT_CODE%]. Stopping launcher.
+    goto :eof
+)
+
 if "%EXIT_CODE%"=="3" (
     echo [%date% %time%] vibe-bot requested restart [exit=3]. Restarting in 1 second...
     >>"%LAUNCHER_LOG%" echo [%date% %time%] vibe-bot requested restart [exit=3]. Restarting in 1s...

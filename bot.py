@@ -53,6 +53,10 @@ from git_helper import GitHelper, GitRemoteStatus, suggest_commit_message
 from sys_helper import (
     PCStatus,
     PowerScheme,
+    _fmt_mhz,
+    _fmt_pct,
+    _fmt_temp,
+    _fmt_watt,
     get_pc_status,
     get_power_schemes,
     set_power_scheme,
@@ -209,11 +213,20 @@ class ActionTokenStore:
         for tok in expired:
             self._tokens.pop(tok, None)
 
-    def create(self, payload: dict[str, Any], *, now: float | None = None) -> str:
+    def create(
+        self,
+        payload: dict[str, Any],
+        *,
+        now: float | None = None,
+        ttl_sec: int | None = None,
+    ) -> str:
         current = time.monotonic() if now is None else now
         self._purge(current)
         token = secrets.token_hex(6)
-        self._tokens[token] = _TokenRecord(payload=payload, expires_at=current + self.ttl_sec)
+        effective_ttl = self.ttl_sec if ttl_sec is None else max(1, int(ttl_sec))
+        self._tokens[token] = _TokenRecord(
+            payload=payload, expires_at=current + effective_ttl
+        )
         return token
 
     def consume(
@@ -529,7 +542,6 @@ class VibeBot:
         self.chat_state = ChatStateManager()
         self._scan_cache: list[Path] = []
         self._model_cache: list[tuple[str, str]] = []
-        self._running_stop_tokens: dict[str, str] = {}
         self.exit_code: int = EXIT_CODE_NORMAL
         self.shutdown_reason: str = "정상 종료 (Ctrl+C 또는 종료 신호)"
         self._monitor_task: asyncio.Task[None] | None = None
@@ -624,18 +636,6 @@ class VibeBot:
                 else:
                     lines.append(escape_html(line))
             return "\n".join(lines)
-
-        def _fmt_pct(val: Optional[float]) -> str:
-            return f"{val:.1f}%" if val is not None else "N/A"
-
-        def _fmt_mhz(val: Optional[float]) -> str:
-            return f"{val:,.0f} MHz" if val is not None else "N/A"
-
-        def _fmt_temp(val: Optional[float]) -> str:
-            return f"{val:.1f}°C" if val is not None else "N/A"
-
-        def _fmt_watt(val: Optional[float]) -> str:
-            return f"{val:.1f} W" if val is not None else "N/A"
 
         lines: list[str] = [bold_html(title)]
         if status.active_power_scheme is not None:
@@ -1940,14 +1940,12 @@ class VibeBot:
             )
         except ProjectBusyError as exc:
             await self._safe_clear_markup(running_msg)
-            self._running_stop_tokens.pop(stop_token, None)
             self.tokens.revoke(stop_token)
             await self._send_message(context.bot, chat_id, str(exc))
             return
         except Exception as exc:
             logger.exception("Unexpected error during agy execution")
             await self._safe_clear_markup(running_msg)
-            self._running_stop_tokens.pop(stop_token, None)
             self.tokens.revoke(stop_token)
             await self._send_message(
                 context.bot,
@@ -1969,7 +1967,6 @@ class VibeBot:
         )
 
         await self._safe_clear_markup(running_msg)
-        self._running_stop_tokens.pop(stop_token, None)
         self.tokens.revoke(stop_token)
 
         # One-shot new session always returns to continue mode after execution
@@ -2118,7 +2115,7 @@ class VibeBot:
         raw_text = update.effective_message.text if update.effective_message else "/del"
         logger.info("[TG IN] CMD chat=%s | %s", chat_id, format_log_preview(raw_text))
         if not context.args:
-            await self._send_message(context.bot, chat_id, "사용법: /del <별칭>")
+            await self._send_message(context.bot, chat_id, "사용법: /del <ID>")
             return
         alias = context.args[0].strip()
         try:
@@ -3034,8 +3031,10 @@ class VibeBot:
         use_continue = not self.state.is_new_session_armed(entry.alias)
         self.state.set_last_prompt(entry.alias, user_text)
 
-        stop_token = self.tokens.create({"kind": "stop", "alias": entry.alias})
-        self._running_stop_tokens[stop_token] = entry.alias
+        stop_ttl = max(TOKEN_TTL_SEC, self.config.default_timeout_sec + 60)
+        stop_token = self.tokens.create(
+            {"kind": "stop", "alias": entry.alias}, ttl_sec=stop_ttl
+        )
 
         conv_label = "이어가기(-c)" if use_continue else "새 대화(1회)"
         mode_line = f"실행 모드: {self.config.effective_agy_mode_label()}"
